@@ -1,4 +1,4 @@
-# Directory Open 1.0.1
+# Directory Open 1.0.2 development preview
 
 Directory Open (DOpen) is a compact GTK4 dual-pane file manager for Linux. Its
 source/destination workflow is inspired by Directory Opus 4, while the program
@@ -9,21 +9,11 @@ workflow.
 This is a source test build for 64-bit Raspberry Pi OS Trixie and compatible
 Debian 13 arm64/x86-64 systems.
 
-## 1.0.1 highlights
+## PFS3 in 1.0.2
 
-- Added native FUSE3 mounting for PFS3 HDFs using the qualified libPFS3 0.14.0
-  reader/writer.
-- Double-clicking browses a PFS3 image read-only in the active lister;
-  right-clicking opens it in the opposite lister.
-- Added a central **Image Actions** requester for RDB partition choice,
-  read-only/writable mode and target lister.
-- Writable mounts require a complete synced, byte-for-byte verified backup
-  before the mount is exposed.
-- Added temporary PFS3 drives with one-click safe eject.
-- Added normal full-volume handling, exclusive cooperative image locking,
-  comments/protection xattrs and clean application-shutdown unmounting.
-
-See `PFS3-MOUNTING.md` and `TESTING-1.0.0.md`.
+Includes the 0.17.0-dev3 helper. Writable images open with a verified backup.
+Use Image Actions for read-only access or to skip an extra backup on a copy.
+See [PFS3 mounting](PFS3-MOUNTING.md) before testing.
 
 ## 0.6.1 archive highlights
 

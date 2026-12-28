@@ -1,7 +1,7 @@
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
 
-#include "pfs3.h"
+#include "pfs3_internal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -95,27 +95,7 @@ static bool read_exact_at(struct pfs3_image *image,
                           size_t length,
                           struct pfs3_error *error)
 {
-    uint64_t end;
-    if (!add_u64(offset, (uint64_t)length, &end) || end > image->size_bytes) {
-        set_error(error,
-                  "read outside image: offset=%" PRIu64 ", length=%zu, image=%" PRIu64,
-                  offset, length, image->size_bytes);
-        return false;
-    }
-    if (offset > (uint64_t)INT64_MAX) {
-        set_error(error, "file offset is too large for this build");
-        return false;
-    }
-    if (fseeko(image->fp, (off_t)offset, SEEK_SET) != 0) {
-        set_error(error, "seek failed at offset %" PRIu64 ": %s", offset, strerror(errno));
-        return false;
-    }
-    if (fread(buffer, 1, length, image->fp) != length) {
-        set_error(error, "short read at offset %" PRIu64 ": %s", offset,
-                  ferror(image->fp) ? strerror(errno) : "unexpected end of file");
-        return false;
-    }
-    return true;
+    return pfs3_storage_read(image, offset, buffer, length, error);
 }
 
 static bool checksum_valid(const uint8_t *block, size_t block_size)
@@ -137,54 +117,19 @@ static bool checksum_valid(const uint8_t *block, size_t block_size)
     return sum == 0;
 }
 
-static bool image_open_mode(struct pfs3_image *image, const char *path, bool writable,
-                            struct pfs3_error *error)
-{
-    off_t size;
-    struct stat st;
-
-    memset(image, 0, sizeof(*image));
-    if (lstat(path, &st) != 0) {
-        set_error(error, "cannot stat '%s': %s", path, strerror(errno));
-        return false;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        set_error(error, "refusing to open non-regular file '%s'", path);
-        return false;
-    }
-    image->fp = fopen(path, writable ? "r+b" : "rb");
-    if (!image->fp) {
-        set_error(error, "cannot open '%s': %s", path, strerror(errno));
-        return false;
-    }
-    if (fseeko(image->fp, 0, SEEK_END) != 0 || (size = ftello(image->fp)) < 0) {
-        set_error(error, "cannot determine size of '%s': %s", path, strerror(errno));
-        fclose(image->fp);
-        image->fp = NULL;
-        return false;
-    }
-    image->size_bytes = (uint64_t)size;
-    image->writable = writable;
-    snprintf(image->path, sizeof(image->path), "%s", path);
-    return true;
-}
-
 bool pfs3_image_open(struct pfs3_image *image, const char *path, struct pfs3_error *error)
 {
-    return image_open_mode(image, path, false, error);
+    return pfs3_storage_open(image, path, false, error);
 }
 
 bool pfs3_image_open_rw(struct pfs3_image *image, const char *path, struct pfs3_error *error)
 {
-    return image_open_mode(image, path, true, error);
+    return pfs3_storage_open(image, path, true, error);
 }
 
 void pfs3_image_close(struct pfs3_image *image)
 {
-    if (image && image->fp) {
-        fclose(image->fp);
-        image->fp = NULL;
-    }
+    pfs3_storage_close(image);
 }
 
 static void read_bstr(const uint8_t *src, size_t src_size, char *dst, size_t dst_size)
@@ -623,7 +568,7 @@ bool pfs3_volume_open(struct pfs3_volume *volume,
     volume->root.root_cluster_blocks = be16(root + 66);
     volume->root.blocks_free = be32(root + 68);
     volume->root.always_free = be32(root + 72);
-    volume->root.roving = be32(root + 76);
+    volume->root.roving = be32(root + 76) * 32u;
     volume->root.disksize_blocks = be32(root + 84);
     volume->root.extension_block = be32(root + 88);
     volume->lab_write_profile = (be32(root + 92) == LAB_MARKER);
@@ -1011,6 +956,23 @@ static int lookup_callback(const struct pfs3_dir_entry *entry, void *userdata)
     return 0;
 }
 
+/* Only an initial, matching Amiga volume qualifier can be discarded.
+ * A colon within a slash path must never redirect an operation to root. */
+char *pfs3_object_start(const struct pfs3_volume *v, char *path,
+                        struct pfs3_error *error)
+{
+    char *colon = strchr(path, ':');
+    if (!colon) return path;
+    size_t n = (size_t)(colon - path);
+    if (memchr(path, '/', n) || strchr(colon + 1, ':') ||
+        (n && (strlen(v->root.volume_name) != n ||
+               strncasecmp(path, v->root.volume_name, n)))) {
+        set_error(error, "invalid colon or foreign volume in object path");
+        return NULL;
+    }
+    return colon + 1;
+}
+
 bool pfs3_lookup_path(struct pfs3_volume *volume,
                       const char *path,
                       struct pfs3_dir_entry *entry,
@@ -1036,12 +998,8 @@ bool pfs3_lookup_path(struct pfs3_volume *volume,
         return false;
     }
     snprintf(copy, sizeof(copy), "%s", path);
-    cursor = strchr(copy, ':');
-    if (cursor) {
-        cursor++;
-    } else {
-        cursor = copy;
-    }
+    cursor = pfs3_object_start(volume, copy, error);
+    if (!cursor) return false;
     while (*cursor == '/') cursor++;
 
     while (*cursor) {

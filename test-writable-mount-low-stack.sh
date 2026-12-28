@@ -19,6 +19,7 @@ cleanup() {
     if mountpoint -q -- "$mountpoint"; then
         fusermount3 -u -- "$mountpoint" 2>/dev/null || true
     fi
+    if mountpoint -q -- "$mountpoint"; then echo "Still mounted. Preserved $test_root" >&2; return 1; fi
     rm -rf -- "$test_root"
 }
 trap cleanup EXIT
@@ -35,7 +36,7 @@ fi
 cp --reflink=auto -- "$image" "$test_image"
 mkdir -p -- "$mountpoint" "$backups"
 
-args=(--image "$test_image" --mountpoint "$mountpoint" --backup-dir "$backups")
+args=(--read-write --image "$test_image" --mountpoint "$mountpoint" --backup-dir "$backups")
 if [[ -n $partition ]]; then
     args+=(--partition "$partition")
 fi

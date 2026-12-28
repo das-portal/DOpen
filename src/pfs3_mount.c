@@ -6,6 +6,7 @@
 #include <glib/gstdio.h>
 #include <errno.h>
 #include <signal.h>
+#include <unistd.h>
 #include <string.h>
 
 typedef struct {
@@ -94,28 +95,13 @@ static gboolean path_has_prefix(const char *path, const char *prefix)
 
 static char *find_helper(void)
 {
-    const char *override = g_getenv("DOPEN_PFS3FS");
-    g_autofree char *found = NULL;
-    g_autofree char *executable = NULL;
-    g_autofree char *directory = NULL;
-    g_autofree char *sibling = NULL;
-
-    if (override != NULL && *override != '\0' &&
-        g_file_test(override, G_FILE_TEST_IS_EXECUTABLE))
-        return g_strdup(override);
-    found = g_find_program_in_path("dopen-pfs3fs");
-    if (found != NULL) return g_steal_pointer(&found);
-    executable = g_file_read_link("/proc/self/exe", NULL);
-    if (executable != NULL) {
-        directory = g_path_get_dirname(executable);
-        sibling = g_build_filename(directory, "dopen-pfs3fs", NULL);
-        if (g_file_test(sibling, G_FILE_TEST_IS_EXECUTABLE))
-            return g_steal_pointer(&sibling);
-    }
-    sibling = g_build_filename(g_get_current_dir(), "build", "dopen-pfs3fs", NULL);
-    if (g_file_test(sibling, G_FILE_TEST_IS_EXECUTABLE))
-        return g_steal_pointer(&sibling);
-    return NULL;
+    /* Never pick up an old driver from PATH or the current directory. */
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!exe) return NULL;
+    g_autofree char *dir = g_path_get_dirname(exe);
+    g_autofree char *helper = g_build_filename(dir, "dopen-pfs3fs", NULL);
+    return g_file_test(helper, G_FILE_TEST_IS_EXECUTABLE)
+        ? g_steal_pointer(&helper) : NULL;
 }
 
 static void show_error(DOpenPFS3Manager *manager, const char *title, const char *message)
@@ -244,7 +230,7 @@ static gboolean subprocess_is_running(GSubprocess *process)
 
     if (process == NULL) return FALSE;
     identifier = g_subprocess_get_identifier(process);
-    if (identifier == NULL || *identifier == '\0') return TRUE;
+    if (identifier == NULL || *identifier == '\0') return FALSE;
     /* Read the process status file, not the /proc/<pid> directory itself.
      * Trying to read the directory always fails, which previously made every
      * live helper look dead.  The error path then called the synchronous
@@ -339,7 +325,6 @@ static gboolean unmount_one(PFS3Mount *mount)
             g_subprocess_force_exit(mount->process);
         (void)g_subprocess_wait(mount->process, NULL, NULL);
     }
-    g_rmdir(mount->mount_path);
     return TRUE;
 }
 
@@ -347,6 +332,7 @@ static void mount_free(PFS3Mount *mount)
 {
     if (mount == NULL) return;
     if (mount->poll_id != 0) g_source_remove(mount->poll_id);
+    if (mount->mount_path) g_rmdir(mount->mount_path);
     g_clear_object(&mount->process);
     g_free(mount->image_path); g_free(mount->mount_path); g_free(mount->label);
     g_free(mount);
@@ -414,9 +400,6 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
                         DOpenLister *target)
 {
     g_autofree char *image_path = g_file_get_path(image);
-    g_autofree char *identity = NULL;
-    g_autofree char *hash = NULL;
-    g_autofree char *leaf = NULL;
     g_autofree char *partition_text = NULL;
     g_autoptr(GSubprocessLauncher) launcher = NULL;
     g_autoptr(GError) error = NULL;
@@ -443,20 +426,17 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
                    "Eject the read-only mount before mounting this partition writable.");
         return;
     }
-    identity = g_strdup_printf("%s:%d", image_path, partition->index);
-    hash = g_compute_checksum_for_string(G_CHECKSUM_SHA256, identity, -1);
-    leaf = g_strdup_printf("%.20s-p%d", hash, partition->index);
     mount = g_new0(PFS3Mount, 1);
     mount->manager = manager;
     mount->image_path = g_strdup(image_path);
-    mount->mount_path = g_build_filename(manager->mount_root, leaf, NULL);
+    mount->mount_path = g_build_filename(manager->mount_root, "volume-XXXXXX", NULL);
     mount->label = g_strdup(partition->name != NULL && *partition->name != '\0'
                                 ? partition->name : "PFS3");
     mount->partition = partition->index;
     mount->writable = writable;
     mount->backup_skipped = writable && skip_backup;
     mount->target = target;
-    if (g_mkdir_with_parents(mount->mount_path, 0700) != 0) {
+    if (g_mkdtemp(mount->mount_path) == NULL) {
         show_error(manager, "Could not create mount point", g_strerror(errno));
         mount_free(mount); return;
     }
@@ -470,6 +450,7 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
         g_ptr_array_add(argv, g_strdup(partition_text));
     }
     if (writable) {
+        g_ptr_array_add(argv, g_strdup("--read-write"));
         if (skip_backup) {
             g_ptr_array_add(argv, g_strdup("--no-backup"));
         } else {
@@ -558,16 +539,13 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     GtkWidget *partition_label = gtk_label_new("Partition");
     GtkWidget *partition_selector = gtk_combo_box_text_new();
     GtkWidget *mode_label = gtk_label_new("Access");
-    GtkWidget *read_only = gtk_check_button_new_with_label("Read-only (default)");
-    GtkWidget *writable = gtk_check_button_new_with_label("Writable — create and verify backup first");
+    GtkWidget *read_only = gtk_check_button_new_with_label("Read-only");
+    GtkWidget *writable = gtk_check_button_new_with_label("Read & write");
     GtkWidget *skip_backup = gtk_check_button_new_with_label(
-        "Test copy — skip backup (disposable HDFs only)");
+        "Working copy already backed up — skip extra backup");
     GtkWidget *target_label = gtk_label_new("Open in");
     GtkWidget *current = gtk_check_button_new_with_label("This lister");
     GtkWidget *opposite = gtk_check_button_new_with_label("Opposite lister");
-    GtkWidget *warning = gtk_label_new(
-        "Never open the same HDF in Amiberry while it is mounted here. "
-        "A full HDF is handled normally: delete still works and released space is reusable.");
     ImageDialogData *data = g_new0(ImageDialogData, 1);
     g_autofree char *image_path = g_file_get_path(image);
     gboolean have_existing = FALSE;
@@ -575,16 +553,19 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     for (guint i = 0; i < partitions->len; i++) {
         PFS3Partition *partition = g_ptr_array_index(partitions, i);
         g_autofree char *size = g_format_size_full(partition->size, G_FORMAT_SIZE_IEC_UNITS);
-        g_autofree char *text = g_strdup_printf("%s: — %s — %s",
-            partition->name, partition->dostype, size);
+        g_autofree char *text = g_strdup_printf("%s: — %s %s",
+            partition->name, partition->dostype, partition->size ? size : "");
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(partition_selector), text);
     }
     for (guint i = 0; i < manager->mounts->len; i++) {
         PFS3Mount *mount = g_ptr_array_index(manager->mounts, i);
         if (g_strcmp0(mount->image_path, image_path) == 0) have_existing = TRUE;
     }
-    if (have_existing)
+    if (have_existing) {
+        gtk_widget_set_visible(skip_backup, FALSE);
+        gtk_widget_set_sensitive(read_only, FALSE);
         gtk_dialog_add_button(GTK_DIALOG(dialog), "Eject mounted partition", 1001);
+    }
     gtk_widget_set_margin_start(box, 14); gtk_widget_set_margin_end(box, 14);
     gtk_widget_set_margin_top(box, 12); gtk_widget_set_margin_bottom(box, 12);
     gtk_label_set_xalign(GTK_LABEL(partition_label), 0.0f);
@@ -597,22 +578,18 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
      * This requester is short-lived and needs only a simple partition list. */
     gtk_combo_box_set_active(GTK_COMBO_BOX(partition_selector), 0);
     gtk_check_button_set_group(GTK_CHECK_BUTTON(writable), GTK_CHECK_BUTTON(read_only));
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(read_only), TRUE);
-    gtk_widget_set_sensitive(writable, !browse_only);
-    gtk_widget_set_sensitive(skip_backup, FALSE);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(browse_only ? read_only : writable), TRUE);
+    gtk_widget_set_sensitive(writable, !browse_only && !have_existing);
+    gtk_widget_set_sensitive(skip_backup, !browse_only);
     g_signal_connect(writable, "toggled", G_CALLBACK(writable_mode_toggled),
                      skip_backup);
     gtk_check_button_set_group(GTK_CHECK_BUTTON(opposite), GTK_CHECK_BUTTON(current));
     gtk_check_button_set_active(GTK_CHECK_BUTTON(current), TRUE);
-    gtk_label_set_wrap(GTK_LABEL(warning), TRUE);
-    gtk_label_set_xalign(GTK_LABEL(warning), 0.0f);
-    gtk_widget_add_css_class(warning, "dim-label");
     gtk_box_append(GTK_BOX(box), partition_label); gtk_box_append(GTK_BOX(box), partition_selector);
     gtk_box_append(GTK_BOX(box), mode_label); gtk_box_append(GTK_BOX(box), read_only);
     gtk_box_append(GTK_BOX(box), writable); gtk_box_append(GTK_BOX(box), skip_backup);
     gtk_box_append(GTK_BOX(box), target_label);
     gtk_box_append(GTK_BOX(box), current); gtk_box_append(GTK_BOX(box), opposite);
-    gtk_box_append(GTK_BOX(box), warning);
     gtk_box_append(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), box);
     data->manager = manager; data->image = g_object_ref(image);
     data->partitions = g_ptr_array_ref(partitions); data->default_target = target;
@@ -634,20 +611,29 @@ gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager, GFile *image,
     g_autofree char *path = NULL;
     PFS3Mount *existing;
     if (manager == NULL || !dopen_pfs3_is_image(image)) return FALSE;
+    path = g_file_get_path(image);
+    /* Probe takes a shared lock. Reuse our own exclusive mount first. */
+    for (guint i = 0; i < manager->mounts->len; i++) {
+        existing = g_ptr_array_index(manager->mounts, i);
+        if (g_strcmp0(path, existing->image_path) != 0) continue;
+        if (existing->poll_id)
+            dopen_lister_set_status(target, "Opening PFS3 volume…");
+        else if (mountpoint_is_active(existing->mount_path))
+            dopen_lister_open_path(target, existing->mount_path);
+        else
+            show_error(manager, "Mount disconnected", "Eject this volume before reopening it.");
+        return TRUE;
+    }
+    gboolean writable = path &&
+                        g_access(path, W_OK) == 0;
     partitions = probe_image(manager, image, &error);
     if (partitions == NULL) {
         show_error(manager, "Could not open PFS3 image", error->message); return TRUE;
     }
     if (partitions->len == 1) {
         PFS3Partition *partition = g_ptr_array_index(partitions, 0);
-        path = g_file_get_path(image);
-        existing = find_mount(manager, path, partition->index);
-        if (existing != NULL && mountpoint_is_active(existing->mount_path))
-            dopen_lister_open_path(target, existing->mount_path);
-        else if (existing != NULL)
-            dopen_lister_set_status(target, "This PFS3 mount is still opening…");
-        else begin_mount(manager, image, partition, FALSE, FALSE, target);
-    } else show_image_dialog(manager, image, partitions, target, TRUE);
+        begin_mount(manager, image, partition, writable, FALSE, target);
+    } else show_image_dialog(manager, image, partitions, target, !writable);
     return TRUE;
 }
 
@@ -667,11 +653,28 @@ void dopen_pfs3_show_image_actions(DOpenPFS3Manager *manager,
         return;
     }
     image = g_ptr_array_index(selected, 0);
+    g_autofree char *path = g_file_get_path(image);
+    for (guint i = 0; i < manager->mounts->len; i++) {
+        PFS3Mount *m = g_ptr_array_index(manager->mounts, i);
+        if (g_strcmp0(m->image_path, path) != 0) continue;
+        if (m->poll_id) {
+            dopen_lister_set_status(active, "Opening PFS3 volume…");
+            return;
+        }
+        partitions = g_ptr_array_new_with_free_func((GDestroyNotify)partition_free);
+        PFS3Partition *part = g_new0(PFS3Partition, 1);
+        part->index = m->partition;
+        part->name = g_strdup(m->label);
+        part->dostype = g_strdup("Mounted");
+        g_ptr_array_add(partitions, part);
+        show_image_dialog(manager, image, partitions, active, !m->writable);
+        return;
+    }
     partitions = probe_image(manager, image, &error);
     if (partitions == NULL) {
         show_error(manager, "Could not inspect PFS3 image", error->message); return;
     }
-    show_image_dialog(manager, image, partitions, active, FALSE);
+    show_image_dialog(manager, image, partitions, active, !path || g_access(path, W_OK) != 0);
 }
 
 DOpenPFS3Manager *dopen_pfs3_manager_new(GtkWindow *window, DOpenLister *left,

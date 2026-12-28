@@ -1101,6 +1101,45 @@ typedef enum {
     TRANSFER_FAILED
 } TransferResult;
 
+/* Compare directory identities as well as names. A symlinked destination
+ * parent or a case alias on PFS3 can hide a recursive transfer. */
+static gboolean
+transfer_overlaps(GFile *source, GFile *target, gboolean directory)
+{
+    if (directory && (g_file_has_prefix(target, source) ||
+                      g_file_has_prefix(source, target))) return TRUE;
+    g_autofree char *src = g_file_get_path(source);
+    g_autofree char *dst = g_file_get_path(target);
+    struct stat a, b;
+    if (!src || !dst || lstat(src, &a)) return FALSE;
+    if (lstat(dst, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        return TRUE;
+    if (!directory) return FALSE;
+    g_autofree char *parent = g_path_get_dirname(dst);
+    for (unsigned i = 0; i < 1024; i++) {
+        if (stat(parent, &b)) return TRUE;
+        if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) return TRUE;
+        struct stat above;
+        g_autofree char *up = g_build_filename(parent, "..", NULL);
+        if (stat(up, &above)) return TRUE;
+        if (above.st_dev == b.st_dev && above.st_ino == b.st_ino) return FALSE;
+        g_free(parent);
+        parent = g_steal_pointer(&up);
+    }
+    return TRUE;
+}
+
+/* Detach the recovery workspace from automatic shutdown cleanup. */
+static void
+retain_transfer_backups(DOpenOperationContext *ctx, GError **error)
+{
+    if (ctx->undo_backup_root) {
+        if (error && *error)
+            g_prefix_error(error, "Recovery files retained in %s. ", ctx->undo_backup_root);
+        g_clear_pointer(&ctx->undo_backup_root, g_free);
+    }
+}
+
 static TransferResult
 transfer_one_to_target(DOpenOperationContext *ctx,
                        GFile *source,
@@ -1159,6 +1198,12 @@ transfer_one_to_target(DOpenOperationContext *ctx,
         }
     }
 
+    if (transfer_overlaps(source, target, source_is_directory)) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_WOULD_RECURSE,
+                            "Source and destination overlap. Choose another drawer.");
+        return TRANSFER_FAILED;
+    }
+
     target_sidecar = uaem_sidecar_for(target);
     target_had_main = g_file_query_exists(target, NULL);
     target_had_sidecar = target_sidecar != NULL &&
@@ -1204,18 +1249,9 @@ transfer_one_to_target(DOpenOperationContext *ctx,
         }
     }
 
-    if (target_had_main && !delete_tree_file(target, error)) {
-        if (backup_main != NULL)
-            delete_tree_file(backup_main, NULL);
-        if (backup_sidecar != NULL)
-            delete_tree_file(backup_sidecar, NULL);
-        return TRANSFER_FAILED;
-    }
-    if (target_had_sidecar && !delete_tree_file(target_sidecar, error)) {
-        if (backup_main != NULL)
-            restore_backup_now(backup_main, target, NULL);
-        if (backup_sidecar != NULL)
-            delete_tree_file(backup_sidecar, NULL);
+    if ((target_had_main && !delete_tree_file(target, error)) ||
+        (target_had_sidecar && !delete_tree_file(target_sidecar, error))) {
+        retain_transfer_backups(ctx, error);
         return TRANSFER_FAILED;
     }
 
@@ -1224,8 +1260,10 @@ transfer_one_to_target(DOpenOperationContext *ctx,
                           target,
                           &move_destination_must_be_preserved,
                           error)) {
-            if (move_destination_must_be_preserved)
+            if (move_destination_must_be_preserved) {
+                retain_transfer_backups(ctx, error);
                 return TRANSFER_FAILED;
+            }
             goto rollback;
         }
     } else if (!copy_tree_to(source, target, G_FILE_COPY_NONE, error)) {
@@ -1312,27 +1350,31 @@ transfer_one_to_target(DOpenOperationContext *ctx,
 
 rollback_after_main:
     if (move) {
+        gboolean preserve = FALSE;
         g_autoptr(GError) rollback_error = NULL;
-        if (g_file_query_exists(target, NULL))
-            g_file_move(target,
-                        source,
-                        G_FILE_COPY_NONE,
-                        NULL,
-                        NULL,
-                        NULL,
-                        &rollback_error);
-    } else {
-        delete_tree_file(target, NULL);
+        if (!move_tree_to(target, source, &preserve, &rollback_error)) {
+            if (error && *error)
+                g_prefix_error(error, "Main item retained at the destination. Rollback failed (%s). ",
+                               rollback_error ? rollback_error->message : "unknown error");
+            retain_transfer_backups(ctx, error);
+            return TRANSFER_FAILED;
+        }
     }
 rollback:
+    /* Never remove a conflicting item created by a concurrent writer. */
+    if (error && g_error_matches(*error, G_IO_ERROR, G_IO_ERROR_EXISTS)) {
+        retain_transfer_backups(ctx, error);
+        return TRANSFER_FAILED;
+    }
     if (backup_main == NULL)
         delete_tree_file(target, NULL);
     if (target_sidecar != NULL && backup_sidecar == NULL)
         delete_tree_file(target_sidecar, NULL);
-    if (backup_main != NULL)
-        restore_backup_now(backup_main, target, NULL);
-    if (backup_sidecar != NULL && target_sidecar != NULL)
-        restore_backup_now(backup_sidecar, target_sidecar, NULL);
+    if (backup_main && !restore_backup_now(backup_main, target, NULL))
+        retain_transfer_backups(ctx, error);
+    if (backup_sidecar && target_sidecar &&
+        !restore_backup_now(backup_sidecar, target_sidecar, NULL))
+        retain_transfer_backups(ctx, error);
     return TRANSFER_FAILED;
 }
 

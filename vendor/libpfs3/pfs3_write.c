@@ -1,7 +1,9 @@
 #define _FILE_OFFSET_BITS 64
 #define _POSIX_C_SOURCE 200809L
 
-#include "pfs3.h"
+#include "pfs3_internal.h"
+#include <fcntl.h>
+#include <sys/file.h>
 
 #include <errno.h>
 #include <inttypes.h>
@@ -32,7 +34,7 @@
 #define LAB_LAST_RESERVED 127u
 #define LAB_NUM_RESERVED 63u
 #define LAB_MIN_SIZE (8ull * 1024ull * 1024ull)
-#define LAB_MAX_SIZE (64ull * 1024ull * 1024ull)
+#define LAB_MAX_SIZE (900ull * 1024ull * 1024ull)
 
 struct pfs3_anode_value {
     uint32_t clustersize;
@@ -130,29 +132,8 @@ static void wr32(uint8_t *p, uint32_t value)
 static bool io_at(struct pfs3_image *image, uint64_t offset, void *buffer,
                   size_t length, bool write, struct pfs3_error *error)
 {
-    if (offset > image->size_bytes || length > image->size_bytes - offset) {
-        werror(error, "%s outside image at offset=%" PRIu64 " length=%zu",
-               write ? "write" : "read", offset, length);
-        return false;
-    }
-    if (fseeko(image->fp, (off_t)offset, SEEK_SET) != 0) {
-        werror(error, "seek failed: %s", strerror(errno));
-        return false;
-    }
-    if (write) {
-        if (!image->writable) {
-            werror(error, "image was not opened writable");
-            return false;
-        }
-        if (fwrite(buffer, 1u, length, image->fp) != length) {
-            werror(error, "write failed: %s", strerror(errno));
-            return false;
-        }
-    } else if (fread(buffer, 1u, length, image->fp) != length) {
-        werror(error, "read failed: %s", ferror(image->fp) ? strerror(errno) : "EOF");
-        return false;
-    }
-    return true;
+    return write ? pfs3_storage_write(image, offset, buffer, length, error)
+                 : pfs3_storage_read(image, offset, buffer, length, error);
 }
 
 static bool volume_io(struct pfs3_volume *volume, uint64_t relative,
@@ -237,6 +218,10 @@ static bool require_writable(struct pfs3_volume *volume,
 {
     if (!volume || !volume->image || !volume->image->writable) {
         werror(error, "write operation requires pfs3_image_open_rw()");
+        return false;
+    }
+    if (volume->root.options & PFS3_MODE_INDEXING) {
+        werror(error, "indexed directory volumes are read-only");
         return false;
     }
     return require_supported(volume, error);
@@ -748,12 +733,12 @@ static bool bitmap_block_location(struct pfs3_volume *volume, uint32_t sequence,
     uint32_t bitmap_index_block;
     bool ok = false;
 
-    if (root_offset + 4u > 512u || root_offset + 4u > root_bytes) {
+    if (root_offset + 4u > (volume->super_index ? 512u : 116u) || root_offset + 4u > root_bytes) {
         werror(error, "bitmap index sequence %" PRIu32 " exceeds root capacity",
                index_sequence);
         return false;
     }
-    root = malloc(root_bytes);
+    root = malloc(512u);
     index_block = malloc(volume->reserved_block_size);
     if (!root || !index_block) {
         free(root);
@@ -761,7 +746,9 @@ static bool bitmap_block_location(struct pfs3_volume *volume, uint32_t sequence,
         werror(error, "out of memory resolving bitmap block");
         return false;
     }
-    if (!root_cluster_io(volume, root, false, error)) goto out;
+    /* Only the first sector contains bitmap index pointers. */
+    if (!volume_io(volume, (uint64_t)ROOT_BLOCK_NUMBER * volume->fs_block_size,
+                   root, 512u, false, error)) goto out;
     bitmap_index_block = rd32(root + root_offset);
     if (!bitmap_index_block ||
         !reserved_io(volume, bitmap_index_block, index_block, false, error) ||
@@ -905,7 +892,7 @@ static bool root_update_free(struct pfs3_volume *volume, int64_t delta,
     volume->root.datestamp++;
     wr32(root + 8u, volume->root.datestamp);
     wr32(root + 68u, volume->root.blocks_free);
-    wr32(root + 76u, roving);
+    wr32(root + 76u, roving / 32u);
     if (!root_cluster_io(volume, root, true, error)) {
         free(root);
         return false;
@@ -1545,7 +1532,7 @@ static bool directory_record_fits(const struct pfs3_volume *volume,
     return true;
 }
 
-static bool split_parent(const char *path, char parent[PFS3_MAX_PATH],
+static bool split_parent(const struct pfs3_volume *volume, const char *path, char parent[PFS3_MAX_PATH],
                          char name[PFS3_MAX_NAME + 1u],
                          struct pfs3_error *error)
 {
@@ -1560,8 +1547,8 @@ static bool split_parent(const char *path, char parent[PFS3_MAX_PATH],
         return false;
     }
     memcpy(copy, path, strlen(path) + 1u);
-    start = strchr(copy, ':');
-    start = start ? start + 1 : copy;
+    start = pfs3_object_start(volume, copy, error);
+    if (!start) return false;
     while (*start == '/') start++;
     length = strlen(start);
     while (length && start[length - 1u] == '/') start[--length] = '\0';
@@ -1621,7 +1608,7 @@ static bool locate_record(struct pfs3_volume *volume, const char *path,
 {
     char parent[PFS3_MAX_PATH];
     uint32_t parent_anode;
-    if (!split_parent(path, parent, base, error) ||
+    if (!split_parent(volume, path, parent, base, error) ||
         !resolve_directory_anode(volume, parent, &parent_anode, error) ||
         !directory_load(volume, parent_anode, parent_directory, error)) return false;
     *index = directory_find(parent_directory, base);
@@ -1731,7 +1718,7 @@ bool pfs3_read_file(struct pfs3_volume *volume, const char *path,
     return ok;
 }
 
-bool pfs3_write_file(struct pfs3_volume *volume, const char *path,
+static bool pfs3_write_file_impl(struct pfs3_volume *volume, const char *path,
                      const void *data, size_t size, bool overwrite,
                      struct pfs3_error *error)
 {
@@ -1752,7 +1739,7 @@ bool pfs3_write_file(struct pfs3_volume *volume, const char *path,
         if (!error->message[0]) werror(error, "unsupported file write request");
         return false;
     }
-    if (!split_parent(path, parent, name, error) ||
+    if (!split_parent(volume, path, parent, name, error) ||
         !resolve_directory_anode(volume, parent, &parent_anode, error) ||
         !directory_load(volume, parent_anode, &directory, error)) return false;
     index = directory_find(&directory, name);
@@ -1803,62 +1790,161 @@ fail:
     return false;
 }
 
-bool pfs3_append_file(struct pfs3_volume *volume, const char *path,
-                      const void *data, size_t size,
-                      struct pfs3_error *error)
+/* Byte ranges on regular files. The caller serialises access to the volume.
+ * All metadata and data mutations share the existing undo transaction. */
+static bool range_io(struct pfs3_volume *v, const struct pfs3_chain *c,
+                     uint64_t off, void *buf, size_t len, bool write,
+                     struct pfs3_error *err)
 {
-    uint8_t *old = NULL;
-    uint8_t *combined;
-    size_t old_size;
-    bool ok;
-    if (!pfs3_read_file(volume, path, &old, &old_size, error)) return false;
-    if (size > SIZE_MAX - old_size) {
-        free(old);
-        werror(error, "append size overflow");
+    uint64_t bs = v->fs_block_size;
+    for (size_t i = 0; i < c->count && len; ++i) {
+        uint64_t bytes = c->items[i].count * bs;
+        if (off >= bytes) { off -= bytes; continue; }
+        size_t n = bytes - off < len ? (size_t)(bytes - off) : len;
+        if (!volume_io(v, c->items[i].start * bs + off, buf, n, write, err)) return false;
+        buf = (uint8_t *)buf + n;
+        len -= n;
+        off = 0;
+    }
+    if (len) werror(err, "short range in file chain");
+    return !len;
+}
+
+static bool valid_chain(struct pfs3_volume *v, struct pfs3_record *r,
+                        struct pfs3_chain *c, struct pfs3_error *err)
+{
+    if (r->type != ST_FILE || r->size > UINT32_MAX ||
+        !chain_load(v, r->anode, c, err) ||
+        c->total_blocks != (r->size + v->fs_block_size - 1u) / v->fs_block_size) {
+        werror(err, "unsupported file or inconsistent allocation length");
         return false;
     }
-    combined = malloc(old_size + size ? old_size + size : 1u);
-    if (!combined) {
-        free(old);
-        werror(error, "out of memory appending file");
-        return false;
+    for (size_t i=0; i<c->count; ++i) {
+        struct pfs3_extent e = c->items[i];
+        if (e.count && (e.start <= v->root.last_reserved ||
+            (uint64_t)e.start + e.count > v->root.disksize_blocks)) {
+            werror(err, "extent outside data area");
+            return false;
+        }
     }
-    memcpy(combined, old, old_size);
-    if (size) memcpy(combined + old_size, data, size);
-    free(old);
-    ok = pfs3_write_file(volume, path, combined, old_size + size, true, error);
-    free(combined);
+    return true;
+}
+
+bool pfs3_read_range(struct pfs3_volume *v, const char *path, uint64_t off,
+                     void *buf, size_t len, struct pfs3_error *err)
+{
+    struct pfs3_error local = {{0}};
+    struct pfs3_directory d = {0};
+    struct pfs3_chain c = {0};
+    char name[PFS3_MAX_NAME+1];
+    int idx;
+    if (!err) err = &local;
+    err->message[0] = 0;
+    if (!locate_record(v,path,&d,&idx,name,err)) return false;
+    struct pfs3_record *r = &d.records[idx];
+    bool ok = (!len || buf) && off <= r->size && len <= r->size-off &&
+              valid_chain(v,r,&c,err) && range_io(v,&c,off,buf,len,false,err);
+    if (!ok && !err->message[0]) werror(err,"invalid read range");
+    chain_reset(&c);
+    directory_reset(&d);
     return ok;
 }
 
-bool pfs3_truncate_file(struct pfs3_volume *volume, const char *path,
-                        uint64_t wanted, struct pfs3_error *error)
+static bool resize_chain(struct pfs3_volume *v, struct pfs3_chain *c,
+                         uint32_t wanted, struct pfs3_error *err)
 {
-    uint8_t *old = NULL;
-    uint8_t *resized;
-    size_t old_size;
-    size_t new_size;
-    bool ok;
-    if (wanted > SIZE_MAX || wanted > UINT32_MAX) {
-        werror(error, "requested file size is too large");
-        return false;
+    uint32_t old = c->total_blocks, first = v->root.last_reserved + 1u;
+    uint32_t cursor = v->root.roving;
+    if (wanted == old) return true;
+    if (wanted > old) {
+        struct pfs3_chain tail = {0};
+        struct pfs3_extent *last = &c->items[c->count-1];
+        if (old) v->root.roving = last->start + last->count - first;
+        if (!chain_allocate(v,c->items[0].anode,wanted-old,&tail,err)) return false;
+        bool ok = true;
+        for (size_t i=0; i<tail.count; ++i) {
+            struct pfs3_extent e = tail.items[i];
+            cursor = e.start + e.count - first;
+            if (!i && !old) {
+                c->items[0] = e;
+                c->total_blocks = e.count;
+            } else if (!i && last->start + last->count == e.start) {
+                last->count += e.count;
+                c->total_blocks += e.count;
+            } else {
+                if ((!i && !anode_alloc(v,&e.anode,err)) ||
+                    !chain_push(c,e.anode,e.start,e.count,err)) { ok=false; break; }
+            }
+        }
+        chain_reset(&tail);
+        if (!ok) return false;
+    } else {
+        uint32_t left = wanted;
+        size_t keep = 1;
+        for (size_t i=0; i<c->count; ++i) {
+            struct pfs3_extent *e = &c->items[i];
+            uint32_t take = left < e->count ? left : e->count;
+            for (uint32_t j=take; j<e->count; ++j)
+                if (!bitmap_set(v,e->start+j,true,err)) return false;
+            if (take) keep=i+1;
+            else if (i && !anode_free(v,e->anode,err)) return false;
+            left -= take;
+            e->count = take;
+        }
+        c->count = keep;
+        c->total_blocks = wanted;
     }
-    new_size = (size_t)wanted;
-    if (!pfs3_read_file(volume, path, &old, &old_size, error)) return false;
-    resized = calloc(1u, new_size ? new_size : 1u);
-    if (!resized) {
-        free(old);
-        werror(error, "out of memory truncating file");
-        return false;
+    return chain_commit(v,c,err) && root_update_free(v,(int64_t)old-wanted,cursor,err);
+}
+
+static bool edit_range(struct pfs3_volume *v, const char *path, uint64_t off,
+                       const void *data, size_t len, bool resize, bool append,
+                       struct pfs3_error *err)
+{
+    struct pfs3_directory d = {0};
+    struct pfs3_chain c = {0};
+    char name[PFS3_MAX_NAME+1];
+    int idx;
+    bool ok = false;
+    if (!require_writable(v,err) || !locate_record(v,path,&d,&idx,name,err)) return false;
+    struct pfs3_record *r = &d.records[idx];
+    if (append) off = r->size;
+    if (off > UINT32_MAX || len > UINT32_MAX-off || (len && !data)) {
+        werror(err,"invalid write range"); goto out;
     }
-    memcpy(resized, old, old_size < new_size ? old_size : new_size);
-    free(old);
-    ok = pfs3_write_file(volume, path, resized, new_size, true, error);
-    free(resized);
+    if (!valid_chain(v,r,&c,err)) goto out;
+    if (!resize && !len) { ok=true; goto out; }
+    uint64_t size = resize ? off : (off+len > r->size ? off+len : r->size);
+    uint32_t bs = v->fs_block_size;
+    if (!resize_chain(v,&c,(uint32_t)((size+bs-1)/bs),err)) goto out;
+    /* A gap, including bytes previously truncated, must read back as zero. */
+    static const uint8_t zero[16384] = {0};
+    for (uint64_t pos=r->size; pos<off;) {
+        size_t n = off-pos > sizeof zero ? sizeof zero : (size_t)(off-pos);
+        if (!range_io(v,&c,pos,(void *)zero,n,true,err)) goto out;
+        pos += n;
+    }
+    if (len && !range_io(v,&c,off,(void *)data,len,true,err)) goto out;
+    r->size = size;
+    amiga_now(&r->day,&r->minute,&r->tick);
+    ok = directory_save(v,&d,err);
+out:
+    chain_reset(&c);
+    directory_reset(&d);
     return ok;
 }
 
-bool pfs3_make_directory(struct pfs3_volume *volume, const char *path,
+bool pfs3_write_range(struct pfs3_volume *v, const char *path, uint64_t off,
+                      const void *data, size_t len, struct pfs3_error *err)
+{
+    struct pfs3_error local = {{0}};
+    if (!err) err=&local;
+    err->message[0]=0;
+    if (!pfs3_transaction_begin(v,err)) return false;
+    bool ok = edit_range(v,path,off,data,len,false,false,err);
+    return pfs3_transaction_end(v,ok,err);
+}
+static bool pfs3_make_directory_impl(struct pfs3_volume *volume, const char *path,
                          struct pfs3_error *error)
 {
     char parent[PFS3_MAX_PATH];
@@ -1873,7 +1959,7 @@ bool pfs3_make_directory(struct pfs3_volume *volume, const char *path,
     struct pfs3_error ignored = {{0}};
 
     if (!require_writable(volume, error) ||
-        !split_parent(path, parent, name, error) ||
+        !split_parent(volume, path, parent, name, error) ||
         !resolve_directory_anode(volume, parent, &parent_anode, error) ||
         !directory_load(volume, parent_anode, &parent_directory, error)) return false;
     if (directory_find(&parent_directory, name) >= 0) {
@@ -1981,7 +2067,7 @@ fail:
     return false;
 }
 
-bool pfs3_remove_object(struct pfs3_volume *volume, const char *path,
+static bool pfs3_remove_object_impl(struct pfs3_volume *volume, const char *path,
                         bool recursive, struct pfs3_error *error)
 {
     if (!require_writable(volume, error)) return false;
@@ -2008,7 +2094,7 @@ static bool directory_is_descendant(struct pfs3_volume *volume,
     return current == directory_anode;
 }
 
-bool pfs3_rename_object(struct pfs3_volume *volume, const char *old_path,
+static bool pfs3_rename_object_impl(struct pfs3_volume *volume, const char *old_path,
                         const char *new_path, struct pfs3_error *error)
 {
     struct pfs3_directory source = {0};
@@ -2024,7 +2110,7 @@ bool pfs3_rename_object(struct pfs3_volume *volume, const char *old_path,
 
     if (!require_writable(volume, error) ||
         !locate_record(volume, old_path, &source, &source_index, old_name, error) ||
-        !split_parent(new_path, new_parent, new_name, error) ||
+        !split_parent(volume, new_path, new_parent, new_name, error) ||
         !resolve_directory_anode(volume, new_parent, &destination_anode, error)) goto fail;
     record = source.records[source_index];
     if (pfs3_type_is_directory(record.type) &&
@@ -2076,7 +2162,7 @@ fail:
     return false;
 }
 
-bool pfs3_set_comment(struct pfs3_volume *volume, const char *path,
+static bool pfs3_set_comment_impl(struct pfs3_volume *volume, const char *path,
                       const char *comment, struct pfs3_error *error)
 {
     struct pfs3_directory directory = {0};
@@ -2100,7 +2186,7 @@ bool pfs3_set_comment(struct pfs3_volume *volume, const char *path,
     return ok;
 }
 
-bool pfs3_set_protection(struct pfs3_volume *volume, const char *path,
+static bool pfs3_set_protection_impl(struct pfs3_volume *volume, const char *path,
                          uint8_t protection, struct pfs3_error *error)
 {
     struct pfs3_directory directory = {0};
@@ -2117,21 +2203,8 @@ bool pfs3_set_protection(struct pfs3_volume *volume, const char *path,
 
 bool pfs3_sync(struct pfs3_volume *volume, struct pfs3_error *error)
 {
-    int descriptor;
-    if (!volume || !volume->image || !volume->image->fp) {
-        werror(error, "volume is not open");
-        return false;
-    }
-    if (fflush(volume->image->fp) != 0) {
-        werror(error, "fflush failed: %s", strerror(errno));
-        return false;
-    }
-    descriptor = fileno(volume->image->fp);
-    if (descriptor >= 0 && fsync(descriptor) != 0) {
-        werror(error, "fsync failed: %s", strerror(errno));
-        return false;
-    }
-    return true;
+    if (!volume) { werror(error, "volume is not open"); return false; }
+    return pfs3_storage_sync(volume->image, error);
 }
 
 static uint32_t hash_u32(uint32_t value)
@@ -2404,6 +2477,8 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
     uint32_t data_blocks;
     uint32_t bits_per;
     uint32_t bitmap_count;
+    const uint32_t last_reserved = size_bytes > (64ull << 20) ? 511u : LAB_LAST_RESERVED;
+    const uint32_t num_reserved = (last_reserved - LAB_FIRST_RESERVED + 1u)/2u;
     uint32_t bitmap_index_block = 4u;
     uint32_t bitmap_first = 6u;
     uint32_t index_block;
@@ -2422,7 +2497,7 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
 
     if (!path || size_bytes < LAB_MIN_SIZE || size_bytes > LAB_MAX_SIZE ||
         size_bytes % LAB_FS_BLOCK != 0u) {
-        werror(error, "lab image size must be 8-64 MiB and a multiple of 512 bytes");
+        werror(error, "lab image size must be 8-900 MiB and a multiple of 512 bytes");
         return false;
     }
     if (lstat(path, &status) == 0 && !S_ISREG(status.st_mode)) {
@@ -2430,26 +2505,33 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
         return false;
     }
     total_blocks = (uint32_t)(size_bytes / LAB_FS_BLOCK);
-    if (total_blocks <= LAB_LAST_RESERVED + 1u) {
+    if (total_blocks <= last_reserved + 1u) {
         werror(error, "lab image is too small");
         return false;
     }
-    data_blocks = total_blocks - (LAB_LAST_RESERVED + 1u);
+    data_blocks = total_blocks - (last_reserved + 1u);
     bits_per = ((LAB_RESERVED_BLOCK - 12u) / 4u) * 32u;
     bitmap_count = (data_blocks + bits_per - 1u) / bits_per;
-    if (!bitmap_count || bitmap_count > 32u) {
+    if (!bitmap_count || bitmap_count > 250u) {
         werror(error, "lab image needs unsupported bitmap count");
         return false;
     }
     index_block = bitmap_first + bitmap_count * LAB_RESERVED_CLUSTER;
     anode_block = index_block + LAB_RESERVED_CLUSTER;
     root_directory_block = anode_block + LAB_RESERVED_CLUSTER;
-    if (root_directory_block > LAB_LAST_RESERVED) {
+    if (root_directory_block > last_reserved) {
         werror(error, "lab metadata does not fit reserved area");
         return false;
     }
-    file = fopen(path, "w+b");
-    if (!file) {
+    descriptor = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (descriptor < 0) {
+        werror(error, "cannot exclusively create new lab image '%s': %s", path, strerror(errno));
+        return false;
+    }
+    if (flock(descriptor, LOCK_EX | LOCK_NB) != 0 ||
+        (file = fdopen(descriptor, "w+b")) == NULL) {
+        close(descriptor); unlink(path);
+
         werror(error, "cannot create '%s': %s", path, strerror(errno));
         return false;
     }
@@ -2475,7 +2557,7 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
     if (name_length > PFS3_MAX_VOLUME_NAME) name_length = PFS3_MAX_VOLUME_NAME;
     root[20u] = (uint8_t)name_length;
     if (name_length) memcpy(root + 21u, volume_name, name_length);
-    wr32(root + 52u, LAB_LAST_RESERVED);
+    wr32(root + 52u, last_reserved);
     wr32(root + 56u, LAB_FIRST_RESERVED);
     wr16(root + 64u, LAB_RESERVED_BLOCK);
     wr16(root + 66u, LAB_RESERVED_CLUSTER);
@@ -2487,7 +2569,7 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
     wr32(root + 116u, index_block);
     wr16(root + 512u, ID_BMBLK);
     wr32(root + 512u + 8u, 0u);
-    for (index = 0u; index < LAB_NUM_RESERVED; ++index) {
+    for (index = 0u; index < num_reserved; ++index) {
         lab_reserved_set(root, index, true);
     }
     lab_reserved_set(root, 0u, false);
@@ -2510,7 +2592,7 @@ bool pfs3_lab_format(const char *path, uint64_t size_bytes,
     lab_reserved_set(root, (root_directory_block - LAB_FIRST_RESERVED) /
                            LAB_RESERVED_CLUSTER, false);
     used_reserved++;
-    wr32(root + 60u, LAB_NUM_RESERVED - used_reserved);
+    wr32(root + 60u, num_reserved - used_reserved);
     if (!file_write_at(file, (uint64_t)ROOT_BLOCK_NUMBER * LAB_FS_BLOCK,
                        root, sizeof(root), error)) goto fail;
 
@@ -2571,4 +2653,144 @@ fail:
     if (file) fclose(file);
     remove(path);
     return false;
+}
+
+/* The outer transaction makes removal + move atomic, including allocation
+ * updates. Open file identities are retained separately by the FUSE adapter. */
+static bool pfs3_rename_replace_impl(struct pfs3_volume *v, const char *from,
+                                    const char *to, bool replace,
+                                    struct pfs3_error *error)
+{
+    struct pfs3_directory src = {0}, dst = {0};
+    char old_name[PFS3_MAX_NAME + 1], new_name[PFS3_MAX_NAME + 1];
+    char parent[PFS3_MAX_PATH];
+    uint32_t parent_anode;
+    int si, di;
+    bool ok = false;
+    if (!require_writable(v, error) ||
+        !locate_record(v, from, &src, &si, old_name, error) ||
+        !split_parent(v, to, parent, new_name, error) ||
+        !resolve_directory_anode(v, parent, &parent_anode, error) ||
+        !directory_load(v, parent_anode, &dst, error)) goto done;
+    if (pfs3_type_is_directory(src.records[si].type) &&
+        directory_is_descendant(v, parent_anode, src.records[si].anode, error)) {
+        werror(error, "cannot move a directory into itself or a descendant"); goto done;
+    }
+    di = directory_find(&dst, new_name);
+    if (di >= 0) {
+        bool same = src.records[si].anode == dst.records[di].anode;
+        bool src_dir = pfs3_type_is_directory(src.records[si].type);
+        bool dst_dir = pfs3_type_is_directory(dst.records[di].type);
+        if (!replace) { werror(error, "destination already exists"); goto done; }
+        if (!same) {
+            if (src_dir != dst_dir) {
+                werror(error, dst_dir ? "destination is a directory" : "destination is not a directory");
+                goto done;
+            }
+            if (!pfs3_remove_object(v, to, false, error)) goto done;
+        }
+    }
+    ok = pfs3_rename_object(v, from, to, error);
+done:
+    directory_reset(&src); directory_reset(&dst);
+    return ok;
+}
+
+bool pfs3_write_file(struct pfs3_volume *volume, const char *path, const void *data, size_t size, bool overwrite, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_write_file_impl(volume, path, data, size, overwrite, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_append_file(struct pfs3_volume *volume, const char *path, const void *data, size_t size, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = edit_range(volume,path,0,data,size,false,true,error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_truncate_file(struct pfs3_volume *volume, const char *path, uint64_t size, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = edit_range(volume,path,size,NULL,0,true,false,error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_make_directory(struct pfs3_volume *volume, const char *path, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_make_directory_impl(volume, path, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_remove_object(struct pfs3_volume *volume, const char *path, bool recursive, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_remove_object_impl(volume, path, recursive, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_rename_object(struct pfs3_volume *volume, const char *old_path, const char *new_path, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_rename_object_impl(volume, old_path, new_path, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_rename_replace(struct pfs3_volume *volume, const char *old_path, const char *new_path, bool replace, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_rename_replace_impl(volume, old_path, new_path, replace, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_set_comment(struct pfs3_volume *volume, const char *path, const char *comment, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_set_comment_impl(volume, path, comment, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_set_protection(struct pfs3_volume *volume, const char *path, uint8_t protection, struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_set_protection_impl(volume, path, protection, error);
+    return pfs3_transaction_end(volume, ok, error);
 }

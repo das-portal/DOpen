@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -28,28 +29,34 @@
 #define PATH_MAX 4096
 #endif
 
-struct dopen_pfs3fs {
+struct fusepfs3 {
     struct pfs3_image image;
     struct pfs3_volume volume;
     struct pfs3_open_options options;
     char image_path[PATH_MAX];
     char backup_path[PATH_MAX];
     bool read_only;
-    int lock_fd;
+    struct file_node *files;
     uid_t uid;
     gid_t gid;
     pthread_mutex_t mutex;
 };
 
-struct open_file {
+/* One coherent object per live anode, shared by ALL open descriptors. */
+struct file_node {
+    struct file_node *next;
+    struct pfs3_dir_entry entry;
     char path[PFS3_MAX_PATH];
-    uint8_t *data;
-    size_t size;
-    size_t capacity;
-    bool dirty;
+    FILE *detached;
+    size_t size, refs;
+    bool linked;
+};
+struct open_file {
+    struct file_node *node;
+    int flags;
 };
 
-static struct dopen_pfs3fs *fs_state(void)
+static struct fusepfs3 *fs_state(void)
 {
     return fuse_get_context()->private_data;
 }
@@ -57,6 +64,10 @@ static struct dopen_pfs3fs *fs_state(void)
 static int pfs_error(const struct pfs3_error *error)
 {
     const char *message = error != NULL ? error->message : "";
+    if (strstr(message, "recovery") || strstr(message, "outcome uncertain")) return -EIO;
+    if (strstr(message, "out of memory") || strstr(message, "memory limit")) return -ENOMEM;
+    if (strstr(message, "descendant")) return -EINVAL;
+    if (strstr(message, "unsupported")) return -EOPNOTSUPP;
     if (strstr(message, "not found") || strstr(message, "was not found")) return -ENOENT;
     if (strstr(message, "already exists")) return -EEXIST;
     if (strstr(message, "not empty")) return -ENOTEMPTY;
@@ -92,283 +103,383 @@ static time_t amiga_time(const struct pfs3_dir_entry *entry)
     return (time_t)value;
 }
 
-static int lookup_locked(struct dopen_pfs3fs *fs, const char *path,
+/* FUSE supplies Linux paths, never Amiga volume qualifiers. Handle-only
+ * callbacks can legitimately have no path (nullpath_ok). */
+static bool invalid_linux_path(const char *path)
+{
+    return path && (path[0] != '/' || strchr(path, ':') != NULL);
+}
+
+static int lookup_locked(struct fusepfs3 *fs, const char *path,
                          struct pfs3_dir_entry *entry, bool *is_root)
 {
+    if (invalid_linux_path(path)) return -EINVAL;
     struct pfs3_error error = {{0}};
+    if (!path) return -ENOENT;
+    if (fs->image.poisoned) return -EIO;
     if (!pfs3_lookup_path(&fs->volume, path, entry, is_root, &error))
         return pfs_error(&error);
     return 0;
 }
 
+#define MAX_FILE_SIZE ((size_t)INT32_MAX)
+
+static struct open_file *handle_of(const struct fuse_file_info *fi)
+{
+    return fi ? (struct open_file *)(uintptr_t)fi->fh : NULL;
+}
+static struct file_node *find_node(struct fusepfs3 *fs, uint32_t anode)
+{
+    for (struct file_node *n = fs->files; n; n = n->next)
+        if (n->linked && n->entry.anode == anode) return n;
+    return NULL;
+}
+static void drop_node(struct fusepfs3 *fs, struct file_node *n)
+{
+    struct file_node **link = &fs->files;
+    while (*link && *link != n) link = &(*link)->next;
+    if (*link) *link = n->next;
+    if (n->detached) fclose(n->detached);
+    free(n);
+}
+static int node_for_path(struct fusepfs3 *fs, const char *path, struct file_node **out)
+{
+    struct pfs3_dir_entry entry;
+    struct file_node *n;
+    bool root = false;
+    int rc = lookup_locked(fs, path, &entry, &root);
+    if (rc) return rc;
+    if (root || pfs3_type_is_directory(entry.type)) return -EISDIR;
+    if (entry.type != -3) return -EOPNOTSUPP;
+    n = find_node(fs, entry.anode);
+    if (n) { *out = n; return 0; }
+    if (entry.size > MAX_FILE_SIZE) return -EFBIG;
+    n = calloc(1, sizeof(*n));
+    if (!n) return -ENOMEM;
+    if (!path || snprintf(n->path, sizeof(n->path), "%s", path) >= (int)sizeof(n->path)) {
+        free(n); return -ENAMETOOLONG;
+    }
+    n->size = (size_t)entry.size;
+    n->entry = entry; n->linked = true;
+    n->next = fs->files; fs->files = n;
+    *out = n;
+    return 0;
+}
+static void fill_stat(struct fusepfs3 *fs, const struct pfs3_dir_entry *entry,
+                       bool root, bool linked, struct stat *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->st_mode = entry_mode(entry, root);
+    if (fs->read_only) st->st_mode &= ~(mode_t)0222;
+    st->st_nlink = !linked ? 0 : (root || pfs3_type_is_directory(entry->type) ? 2 : 1);
+    st->st_size = (off_t)entry->size;
+    st->st_blksize = (blksize_t)fs->volume.fs_block_size;
+    st->st_blocks = (blkcnt_t)((entry->size + 511u) / 512u);
+    st->st_uid = fs->uid; st->st_gid = fs->gid;
+    st->st_mtime = st->st_ctime = st->st_atime = root ? time(NULL) : amiga_time(entry);
+}
 static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
     struct pfs3_dir_entry entry;
     bool root = false;
-    int rc;
-    (void)fi;
-    memset(st, 0, sizeof(*st));
+    int rc = 0;
     pthread_mutex_lock(&fs->mutex);
-    rc = lookup_locked(fs, path, &entry, &root);
-    if (rc == 0) {
-        st->st_mode = entry_mode(&entry, root);
-        if (fs->read_only) st->st_mode &= ~(mode_t)0222;
-        st->st_nlink = root || pfs3_type_is_directory(entry.type) ? 2 : 1;
-        st->st_size = (off_t)entry.size;
-        st->st_blksize = (blksize_t)fs->volume.fs_block_size;
-        st->st_blocks = (blkcnt_t)((entry.size + 511u) / 512u);
-        st->st_uid = fs->uid;
-        st->st_gid = fs->gid;
-        st->st_mtime = st->st_ctime = st->st_atime = root ? time(NULL) : amiga_time(&entry);
+    if (fs->image.poisoned) rc = -EIO;
+    else if (h) {
+        if (h->node->linked) {
+            rc = lookup_locked(fs, h->node->path, &entry, &root);
+            if (!rc) h->node->entry = entry;
+        } else entry = h->node->entry;
+        if (!rc) { entry.size = h->node->size; fill_stat(fs, &entry, false, h->node->linked, st); }
+    } else {
+        rc = lookup_locked(fs, path, &entry, &root);
+        if (!rc) fill_stat(fs, &entry, root, true, st);
+    }
+    pthread_mutex_unlock(&fs->mutex);
+    return rc;
+}
+/* nullpath_ok also suppresses the readdir pathname. Retain a private
+ * directory handle and revalidate the name and anode before listing it. */
+static int fs_opendir(const char *path, struct fuse_file_info *fi)
+{
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = calloc(1, sizeof(*h));
+    bool root = false;
+    if (!h) return -ENOMEM;
+    h->node = calloc(1, sizeof(*h->node));
+    if (!h->node) { free(h); return -ENOMEM; }
+    pthread_mutex_lock(&fs->mutex);
+    int rc = lookup_locked(fs, path, &h->node->entry, &root);
+    if (!rc && !root && !pfs3_type_is_directory(h->node->entry.type))
+        rc = -ENOTDIR;
+    if (!rc && strlen(path) >= sizeof(h->node->path)) rc = -ENAMETOOLONG;
+    if (!rc) {
+        strcpy(h->node->path, path);
+        h->node->linked = true;
+        fi->fh = (uint64_t)(uintptr_t)h;
+    } else {
+        free(h->node);
+        free(h);
     }
     pthread_mutex_unlock(&fs->mutex);
     return rc;
 }
 
+static int fs_releasedir(const char *path, struct fuse_file_info *fi)
+{
+    struct open_file *h = handle_of(fi);
+    (void)path;
+    if (h) {
+        free(h->node);
+        free(h);
+        fi->fh = 0;
+    }
+    return 0;
+}
 struct readdir_context {
     void *buffer;
     fuse_fill_dir_t filler;
 };
-
 static int add_directory_entry(const struct pfs3_dir_entry *entry, void *userdata)
 {
     struct readdir_context *ctx = userdata;
     struct stat st;
     memset(&st, 0, sizeof(st));
-    st.st_mode = entry_mode(entry, false);
-    st.st_size = (off_t)entry->size;
+    st.st_mode = entry_mode(entry, false); st.st_size = (off_t)entry->size;
     return ctx->filler(ctx->buffer, entry->name, &st, 0, 0) != 0 ? 1 : 0;
 }
-
 static int fs_readdir(const char *path, void *buffer, fuse_fill_dir_t filler,
-                      off_t offset, struct fuse_file_info *fi,
-                      enum fuse_readdir_flags flags)
+                      off_t offset, struct fuse_file_info *fi, enum fuse_readdir_flags flags)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_dir_entry entry;
     struct pfs3_error error = {{0}};
     struct readdir_context context = { buffer, filler };
     bool root = false;
     int rc;
-    (void)offset; (void)fi; (void)flags;
+    struct open_file *dir = handle_of(fi);
+    (void)offset; (void)flags;
     pthread_mutex_lock(&fs->mutex);
-    rc = lookup_locked(fs, path, &entry, &root);
-    if (rc == 0 && !root && !pfs3_type_is_directory(entry.type)) rc = -ENOTDIR;
-    if (rc == 0) {
-        filler(buffer, ".", NULL, 0, 0);
-        filler(buffer, "..", NULL, 0, 0);
-        if (!pfs3_list_directory(&fs->volume,
-                                 root ? PFS3_ANODE_ROOTDIR : entry.anode,
-                                 add_directory_entry, &context, &error))
-            rc = pfs_error(&error);
+    rc = lookup_locked(fs, path ? path : (dir ? dir->node->path : NULL), &entry, &root);
+    if (!rc && dir && dir->node->entry.anode != entry.anode) rc = -ESTALE;
+    if (!rc && !root && !pfs3_type_is_directory(entry.type)) rc = -ENOTDIR;
+    if (!rc) {
+        filler(buffer, ".", NULL, 0, 0); filler(buffer, "..", NULL, 0, 0);
+        if (!pfs3_list_directory(&fs->volume, root ? PFS3_ANODE_ROOTDIR : entry.anode,
+                                 add_directory_entry, &context, &error)) rc = pfs_error(&error);
     }
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
-static int load_open_file_locked(struct dopen_pfs3fs *fs, const char *path,
-                                 struct open_file **result)
+/* Keep unlinked descriptors alive in private temporary storage. Prepare
+ * before namespace mutation so a failed copy cannot destroy the original. */
+static int preserve(struct fusepfs3 *fs, struct file_node *n)
 {
-    struct open_file *handle = calloc(1, sizeof(*handle));
-    struct pfs3_error error = {{0}};
-    if (handle == NULL) return -ENOMEM;
-    if (snprintf(handle->path, sizeof(handle->path), "%s", path) >= (int)sizeof(handle->path)) {
-        free(handle);
-        return -ENAMETOOLONG;
+    if (!n) return 0;
+    struct pfs3_error e = {{0}};
+    char buf[65536];
+    FILE *f = tmpfile();
+    if (!f) return -errno;
+    for (size_t off=0; off<n->size;) {
+        size_t len = n->size-off < sizeof buf ? n->size-off : sizeof buf;
+        if (!pfs3_read_range(&fs->volume,n->path,off,buf,len,&e) ||
+            fwrite(buf,1,len,f)!=len) { fclose(f); return -EIO; }
+        off += len;
     }
-    if (!pfs3_read_file(&fs->volume, path, &handle->data, &handle->size, &error)) {
-        free(handle);
-        return pfs_error(&error);
-    }
-    handle->capacity = handle->size;
-    *result = handle;
+    if (fflush(f)) { fclose(f); return -EIO; }
+    n->detached = f;
     return 0;
 }
 
+static void finish_detach(struct file_node *n, int rc)
+{
+    if (!n || !n->detached) return;
+    if (rc) { fclose(n->detached); n->detached=NULL; }
+    else n->linked=false;
+}
+
+static void refresh_node(struct fusepfs3 *fs, struct file_node *n, size_t size)
+{
+    n->size=size;
+    n->entry.size=size;
+    bool root=false;
+    struct pfs3_dir_entry fresh;
+    if (n->linked && !lookup_locked(fs,n->path,&fresh,&root)) n->entry=fresh;
+}
+
+static int resize_node(struct fusepfs3 *fs, struct file_node *n, size_t size)
+{
+    struct pfs3_error e = {{0}};
+    if (size==n->size) return 0;
+    if (n->linked) {
+        if (!pfs3_truncate_file(&fs->volume,n->path,size,&e)) return pfs_error(&e);
+    } else if (ftruncate(fileno(n->detached),(off_t)size)) return -errno;
+    refresh_node(fs,n,size);
+    return 0;
+}
+static int open_locked(struct fusepfs3 *fs, const char *path, struct fuse_file_info *fi)
+{
+    struct open_file *h;
+    struct file_node *n;
+    int rc;
+    if (fs->read_only && (fi->flags & O_ACCMODE) != O_RDONLY) return -EROFS;
+    h = calloc(1, sizeof(*h));
+    if (!h) return -ENOMEM;
+    rc = node_for_path(fs, path, &n);
+    if (rc) { free(h); return rc; }
+    if ((fi->flags & O_TRUNC) && (fi->flags & O_ACCMODE) != O_RDONLY)
+        rc = resize_node(fs, n, 0);
+    if (rc) { if (!n->refs) drop_node(fs, n); free(h); return rc; }
+    h->node = n; h->flags = fi->flags; ++n->refs;
+    fi->fh = (uint64_t)(uintptr_t)h;
+    fi->direct_io = 1; fi->keep_cache = 0;
+    return 0;
+}
 static int fs_open(const char *path, struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
-    struct pfs3_dir_entry entry;
-    struct open_file *handle = NULL;
-    bool root = false;
+    struct fusepfs3 *fs = fs_state();
     int rc;
     pthread_mutex_lock(&fs->mutex);
-    rc = lookup_locked(fs, path, &entry, &root);
-    if (rc == 0 && (root || !pfs3_type_is_file(entry.type))) rc = -EISDIR;
-    if (rc == 0 && fs->read_only && (fi->flags & O_ACCMODE) != O_RDONLY) rc = -EROFS;
-    if (rc == 0) rc = load_open_file_locked(fs, path, &handle);
-    if (rc == 0 && (fi->flags & O_TRUNC) != 0 && (fi->flags & O_ACCMODE) != O_RDONLY) {
-        handle->size = 0;
-        handle->dirty = true;
-    }
-    pthread_mutex_unlock(&fs->mutex);
-    if (rc == 0) fi->fh = (uint64_t)(uintptr_t)handle;
-    return rc;
+    rc = fs->image.poisoned ? -EIO : open_locked(fs, path, fi);
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
-    struct open_file *handle;
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_error error = {{0}};
-    int rc = 0;
+    struct pfs3_dir_entry entry;
+    bool root = false;
+    int rc;
     (void)mode;
     if (fs->read_only) return -EROFS;
-    handle = calloc(1, sizeof(*handle));
-    if (handle == NULL) return -ENOMEM;
-    if (snprintf(handle->path, sizeof(handle->path), "%s", path) >= (int)sizeof(handle->path)) {
-        free(handle);
-        return -ENAMETOOLONG;
-    }
     pthread_mutex_lock(&fs->mutex);
-    if (!pfs3_write_file(&fs->volume, path, NULL, 0, false, &error) ||
-        !pfs3_sync(&fs->volume, &error)) rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    if (rc != 0) { free(handle); return rc; }
-    fi->fh = (uint64_t)(uintptr_t)handle;
-    return 0;
+    rc = lookup_locked(fs, path, &entry, &root);
+    if (!rc && (fi->flags & O_EXCL)) rc = -EEXIST;
+    else if (rc == -ENOENT) {
+        rc = pfs3_write_file(&fs->volume, path, NULL, 0, false, &error) ? 0 : pfs_error(&error);
+    }
+    if (!rc) rc = open_locked(fs, path, fi);
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_read(const char *path, char *buffer, size_t size, off_t offset,
                    struct fuse_file_info *fi)
 {
-    struct open_file *handle = (struct open_file *)(uintptr_t)fi->fh;
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
+    int rc;
     (void)path;
-    if (handle == NULL || offset < 0) return -EBADF;
-    if ((uint64_t)offset >= handle->size) return 0;
-    if (size > handle->size - (size_t)offset) size = handle->size - (size_t)offset;
-    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
-    memcpy(buffer, handle->data + offset, size);
-    return (int)size;
-}
-
-static int reserve_buffer(struct open_file *handle, size_t wanted)
-{
-    size_t capacity;
-    uint8_t *next;
-    if (wanted <= handle->capacity) return 0;
-    capacity = handle->capacity ? handle->capacity : 4096u;
-    while (capacity < wanted) {
-        if (capacity > SIZE_MAX / 2u) { capacity = wanted; break; }
-        capacity *= 2u;
+    if (!h || offset < 0 || (h->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+    pthread_mutex_lock(&fs->mutex);
+    if (fs->image.poisoned) rc = -EIO;
+    else if ((uint64_t)offset >= h->node->size) rc = 0;
+    else {
+        if (size > h->node->size - (size_t)offset) size = h->node->size - (size_t)offset;
+        if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
+        struct pfs3_error e = {{0}};
+        if (h->node->linked)
+            rc = pfs3_read_range(&fs->volume,h->node->path,(uint64_t)offset,buffer,size,&e)
+                 ? (int)size : pfs_error(&e);
+        else {
+            ssize_t got=pread(fileno(h->node->detached),buffer,size,offset);
+            rc=got<0 ? -errno : (int)got;
+        }
     }
-    next = realloc(handle->data, capacity);
-    if (next == NULL) return -ENOMEM;
-    handle->data = next;
-    handle->capacity = capacity;
-    return 0;
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_write(const char *path, const char *buffer, size_t size, off_t offset,
                     struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
-    struct open_file *handle = (struct open_file *)(uintptr_t)fi->fh;
-    size_t end;
-    int rc;
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
+    struct file_node *n;
+    struct pfs3_error e = {{0}};
+    int rc = 0;
     (void)path;
     if (fs->read_only) return -EROFS;
-    if (handle == NULL || offset < 0) return -EBADF;
-    if (size > (size_t)INT_MAX ||
-        (uint64_t)offset > UINT32_MAX ||
-        size > (size_t)(UINT32_MAX - (uint64_t)offset))
-        return -EFBIG;
-    end = (size_t)offset + size;
-    rc = reserve_buffer(handle, end);
-    if (rc != 0) return rc;
-    if ((size_t)offset > handle->size)
-        memset(handle->data + handle->size, 0, (size_t)offset - handle->size);
-    memcpy(handle->data + offset, buffer, size);
-    if (end > handle->size) handle->size = end;
-    handle->dirty = true;
-    return (int)size;
-}
-
-static int commit_handle(struct dopen_pfs3fs *fs, struct open_file *handle)
-{
-    struct pfs3_error error = {{0}};
-    int rc = 0;
-    if (handle == NULL || !handle->dirty) return 0;
+    if (!h || offset < 0 || (h->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (size > INT_MAX) return -EFBIG;
     pthread_mutex_lock(&fs->mutex);
-    if (!pfs3_write_file(&fs->volume, handle->path, handle->data,
-                         handle->size, true, &error) ||
-        !pfs3_sync(&fs->volume, &error)) rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    if (rc == 0) handle->dirty = false;
-    return rc;
+    n = h->node;
+    if (fs->image.poisoned) { rc = -EIO; goto done; }
+    if (!size) goto done; /* A zero-byte write MUST NOT extend the file. */
+    if (h->flags & O_APPEND) offset = (off_t)n->size;
+    if ((uint64_t)offset > MAX_FILE_SIZE || size > MAX_FILE_SIZE - (size_t)offset) {
+        rc = -EFBIG; goto done;
+    }
+    if (n->linked) {
+        if (!pfs3_write_range(&fs->volume,n->path,(uint64_t)offset,buffer,size,&e)) {
+            rc=pfs_error(&e); goto done;
+        }
+        rc=(int)size;
+    } else {
+        ssize_t wrote=pwrite(fileno(n->detached),buffer,size,offset);
+        if (wrote<0) { rc=-errno; goto done; }
+        rc=(int)wrote;
+    }
+    size_t end=(size_t)offset+(size_t)rc;
+    refresh_node(fs,n,end>n->size ? end : n->size);
+done:
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_flush(const char *path, struct fuse_file_info *fi)
 {
+    struct fusepfs3 *fs = fs_state();
+    struct pfs3_error error = {{0}};
+    int rc;
     (void)path;
-    return commit_handle(fs_state(), (struct open_file *)(uintptr_t)fi->fh);
+    if (!handle_of(fi)) return -EBADF;
+    pthread_mutex_lock(&fs->mutex);
+    rc = pfs3_sync(&fs->volume, &error) ? 0 : pfs_error(&error);
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_fsync(const char *path, int datasync, struct fuse_file_info *fi)
 {
-    (void)path; (void)datasync;
-    return commit_handle(fs_state(), (struct open_file *)(uintptr_t)fi->fh);
+    (void)datasync; return fs_flush(path, fi);
 }
-
 static int fs_release(const char *path, struct fuse_file_info *fi)
 {
-    struct open_file *handle = (struct open_file *)(uintptr_t)fi->fh;
-    int rc = commit_handle(fs_state(), handle);
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
     (void)path;
-    if (handle != NULL) { free(handle->data); free(handle); }
+    pthread_mutex_lock(&fs->mutex);
+    if (h) { if (--h->node->refs == 0) drop_node(fs, h->node); free(h); }
     fi->fh = 0;
-    return rc;
+    pthread_mutex_unlock(&fs->mutex);
+    return 0;
 }
-
 static int fs_truncate(const char *path, off_t size, struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
-    struct open_file *handle = fi != NULL ? (struct open_file *)(uintptr_t)fi->fh : NULL;
-    struct pfs3_error error = {{0}};
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
+    struct file_node *n = h ? h->node : NULL;
     int rc = 0;
     if (fs->read_only) return -EROFS;
-    if (size < 0 || (uint64_t)size > UINT32_MAX) return -EFBIG;
-    if (handle != NULL) {
-        rc = reserve_buffer(handle, (size_t)size);
-        if (rc != 0) return rc;
-        if ((size_t)size > handle->size)
-            memset(handle->data + handle->size, 0, (size_t)size - handle->size);
-        handle->size = (size_t)size;
-        handle->dirty = true;
-        return 0;
-    }
+    if (size < 0) return -EINVAL;
+    if ((uint64_t)size > MAX_FILE_SIZE) return -EFBIG;
+    if (h && (h->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     pthread_mutex_lock(&fs->mutex);
-    if (!pfs3_truncate_file(&fs->volume, path, (uint64_t)size, &error) ||
-        !pfs3_sync(&fs->volume, &error)) rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
+    if (fs->image.poisoned) rc = -EIO;
+    else if (!n) rc = node_for_path(fs, path, &n);
+    if (!rc) rc = resize_node(fs, n, (size_t)size);
+    if (n && !n->refs) drop_node(fs, n);
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
-static int simple_mutation(bool (*operation)(struct pfs3_volume *, const char *,
-                                              struct pfs3_error *),
-                           const char *path)
-{
-    struct dopen_pfs3fs *fs = fs_state();
-    struct pfs3_error error = {{0}};
-    int rc = 0;
-    if (fs->read_only) return -EROFS;
-    pthread_mutex_lock(&fs->mutex);
-    if (!operation(&fs->volume, path, &error) || !pfs3_sync(&fs->volume, &error))
-        rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
-}
-
 static int fs_mkdir(const char *path, mode_t mode)
 {
+    if (invalid_linux_path(path)) return -EINVAL;
+    struct fusepfs3 *fs = fs_state();
+    struct pfs3_error error = {{0}};
+    int rc;
     (void)mode;
-    return simple_mutation(pfs3_make_directory, path);
+    if (fs->read_only) return -EROFS;
+    pthread_mutex_lock(&fs->mutex);
+    rc = pfs3_make_directory(&fs->volume, path, &error) ? 0 : pfs_error(&error);
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int remove_path(const char *path, bool directory)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_error error = {{0}};
     struct pfs3_dir_entry entry;
     bool root = false;
@@ -376,55 +487,95 @@ static int remove_path(const char *path, bool directory)
     if (fs->read_only) return -EROFS;
     pthread_mutex_lock(&fs->mutex);
     rc = lookup_locked(fs, path, &entry, &root);
-    if (rc == 0 && root) rc = -EBUSY;
-    if (rc == 0 && directory != pfs3_type_is_directory(entry.type))
-        rc = directory ? -ENOTDIR : -EISDIR;
-    if (rc == 0 && (!pfs3_remove_object(&fs->volume, path, false, &error) ||
-                    !pfs3_sync(&fs->volume, &error))) rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
+    if (!rc && root) rc = -EBUSY;
+    if (!rc && directory != pfs3_type_is_directory(entry.type)) rc = directory ? -ENOTDIR : -EISDIR;
+    if (!rc) {
+        struct file_node *n = find_node(fs,entry.anode);
+        rc=preserve(fs,n);
+        if (!rc && !pfs3_remove_object(&fs->volume,path,false,&error)) rc=pfs_error(&error);
+        finish_detach(n,rc);
+    }
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
-
 static int fs_unlink(const char *path) { return remove_path(path, false); }
 static int fs_rmdir(const char *path) { return remove_path(path, true); }
-
+/* libPFS3 names are case-insensitive. Compare at a component boundary so a
+ * move of /a never rewrites /abc, and alternate spelling cannot stale handles. */
+static bool path_under(const char *path, const char *parent)
+{
+    size_t len = strlen(parent);
+    return strncasecmp(path, parent, len) == 0 && (path[len] == 0 || path[len] == '/');
+}
 static int fs_rename(const char *from, const char *to, unsigned int flags)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    if (invalid_linux_path(from) || invalid_linux_path(to)) return -EINVAL;
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_error error = {{0}};
-    int rc = 0;
+    struct pfs3_dir_entry source, destination;
+    bool source_root = false, dest_root = false;
+    int rc, dest_rc;
+    size_t from_len, to_len;
     if (fs->read_only) return -EROFS;
-    if (flags != 0u) return -EINVAL;
+    if (flags & 2u) return -EOPNOTSUPP; /* RENAME_EXCHANGE not implemented. */
+    if (flags & ~1u) return -EINVAL; /* only RENAME_NOREPLACE is supported */
+    if (!from || !to) return -EINVAL;
+    from_len = strlen(from); to_len = strlen(to);
     pthread_mutex_lock(&fs->mutex);
-    if (!pfs3_rename_object(&fs->volume, from, to, &error) ||
-        !pfs3_sync(&fs->volume, &error)) rc = pfs_error(&error);
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
+    rc = lookup_locked(fs, from, &source, &source_root);
+    dest_rc = lookup_locked(fs, to, &destination, &dest_root);
+    if (!rc && (source_root || (!dest_rc && dest_root))) rc = -EBUSY;
+    if (!rc && dest_rc && dest_rc != -ENOENT) rc = dest_rc;
+    /* Preflight every open descendant BEFORE mutating the filesystem. */
+    if (!rc) for (struct file_node *n = fs->files; n; n = n->next) {
+        if (n->linked && path_under(n->path, from) &&
+            to_len + strlen(n->path) - from_len >= sizeof(n->path)) { rc = -ENAMETOOLONG; break; }
+    }
+    struct file_node *old = NULL;
+    if (!rc && !dest_rc && destination.anode != source.anode) {
+        old=find_node(fs,destination.anode);
+        rc=preserve(fs,old);
+    }
+    if (!rc && !pfs3_rename_replace(&fs->volume, from, to, !(flags & 1u), &error))
+        rc = pfs_error(&error);
+    finish_detach(old,rc);
+    if (!rc) {
+        for (struct file_node *n = fs->files; n; n = n->next) {
+            if (n->linked && path_under(n->path, from)) {
+                char changed[PFS3_MAX_PATH];
+                memcpy(changed, to, to_len);
+                strcpy(changed + to_len, n->path + from_len);
+                strcpy(n->path, changed);
+            }
+        }
+    }
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
 
 static int fs_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
     struct pfs3_dir_entry entry;
     struct pfs3_error error = {{0}};
     bool root = false;
     uint8_t protection;
-    int rc;
-    (void)fi;
+    int rc = 0;
     if (fs->read_only) return -EROFS;
     pthread_mutex_lock(&fs->mutex);
-    rc = lookup_locked(fs, path, &entry, &root);
-    if (rc == 0 && root) rc = -EPERM;
-    if (rc == 0) {
+    if (fs->image.poisoned) rc = -EIO;
+    else if (h && !h->node->linked) entry = h->node->entry;
+    else rc = lookup_locked(fs, h ? h->node->path : path, &entry, &root);
+    if (!rc && root) rc = -EPERM;
+    if (!rc) {
         protection = entry.protection;
         if (mode & 0444) protection &= (uint8_t)~0x08u; else protection |= 0x08u;
         if (mode & 0222) protection &= (uint8_t)~0x05u; else protection |= 0x05u;
         if (mode & 0111) protection &= (uint8_t)~0x02u; else protection |= 0x02u;
-        if (!pfs3_set_protection(&fs->volume, path, protection, &error) ||
-            !pfs3_sync(&fs->volume, &error)) rc = pfs_error(&error);
+        if ((!h || h->node->linked) &&
+            !pfs3_set_protection(&fs->volume, h ? h->node->path : path, protection, &error)) rc = pfs_error(&error);
+        if (!rc && h) h->node->entry.protection = protection;
     }
-    pthread_mutex_unlock(&fs->mutex);
-    return rc;
+    pthread_mutex_unlock(&fs->mutex); return rc;
 }
 
 static int fs_access(const char *path, int mask)
@@ -438,7 +589,7 @@ static int fs_access(const char *path, int mask)
 
 static int fs_statfs(const char *path, struct statvfs *st)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
     (void)path;
     memset(st, 0, sizeof(*st));
     pthread_mutex_lock(&fs->mutex);
@@ -455,7 +606,7 @@ static int fs_statfs(const char *path, struct statvfs *st)
 
 static int fs_getxattr(const char *path, const char *name, char *value, size_t size)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_dir_entry entry;
     bool root = false;
     const void *source;
@@ -493,7 +644,8 @@ static int fs_listxattr(const char *path, char *list, size_t size)
 static int fs_setxattr(const char *path, const char *name, const char *value,
                        size_t size, int flags)
 {
-    struct dopen_pfs3fs *fs = fs_state();
+    if (invalid_linux_path(path)) return -EINVAL;
+    struct fusepfs3 *fs = fs_state();
     struct pfs3_error error = {{0}};
     char comment[256];
     bool ok = false;
@@ -516,19 +668,28 @@ static int fs_setxattr(const char *path, const char *name, const char *value,
     return rc;
 }
 
+static void *fs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
+{
+    /* No kernel writeback or stale path/attribute caches in this safety release.
+     * nullpath_ok enables handle-based operations after rename/unlink. */
+    conn->want &= ~(unsigned int)FUSE_CAP_WRITEBACK_CACHE;
+    cfg->direct_io = 1; cfg->kernel_cache = 0;
+    cfg->entry_timeout = cfg->attr_timeout = cfg->negative_timeout = 0;
+    cfg->nullpath_ok = 1; cfg->hard_remove = 1;
+    return fs_state();
+}
 static void fs_destroy(void *private_data)
 {
-    struct dopen_pfs3fs *fs = private_data;
-    struct pfs3_error error = {{0}};
+    struct fusepfs3 *fs = private_data;
     pthread_mutex_lock(&fs->mutex);
-    if (!fs->read_only) (void)pfs3_sync(&fs->volume, &error);
+    while (fs->files) drop_node(fs, fs->files);
     pfs3_image_close(&fs->image);
     pthread_mutex_unlock(&fs->mutex);
-    if (fs->lock_fd >= 0) { flock(fs->lock_fd, LOCK_UN); close(fs->lock_fd); }
     pthread_mutex_destroy(&fs->mutex);
 }
 
 static const struct fuse_operations operations = {
+    .opendir = fs_opendir, .releasedir = fs_releasedir,
     .getattr = fs_getattr, .readdir = fs_readdir, .open = fs_open,
     .create = fs_create, .read = fs_read, .write = fs_write,
     .flush = fs_flush, .fsync = fs_fsync, .release = fs_release,
@@ -536,7 +697,7 @@ static const struct fuse_operations operations = {
     .rmdir = fs_rmdir, .rename = fs_rename, .chmod = fs_chmod,
     .access = fs_access, .statfs = fs_statfs,
     .getxattr = fs_getxattr, .listxattr = fs_listxattr, .setxattr = fs_setxattr,
-    .destroy = fs_destroy,
+    .init = fs_init, .destroy = fs_destroy,
 };
 
 #define BACKUP_IO_CHUNK (256u * 1024u)
@@ -560,11 +721,21 @@ static bool copy_all(int source, int destination)
         errno = ENOMEM;
         return false;
     }
+    /* Destination is a new exclusive file. Keep zero runs sparse, then
+     * compare all logical bytes, including the holes, before publishing. */
+    static const unsigned char zero[BACKUP_IO_CHUNK];
+    off_t length = 0;
+    if (lseek(source, 0, SEEK_SET) < 0) goto done;
     for (;;) {
         ssize_t got = read_retry(source, buffer, BACKUP_IO_CHUNK);
         ssize_t written = 0;
         if (got < 0) break;
-        if (got == 0) { ok = true; break; }
+        if (got == 0) { ok = ftruncate(destination, length) == 0; break; }
+        length += got;
+        if (!memcmp(buffer, zero, (size_t)got)) {
+            if (lseek(destination, got, SEEK_CUR) < 0) goto done;
+            continue;
+        }
         while (written < got) {
             ssize_t rc = write(destination, buffer + written,
                                (size_t)(got - written));
@@ -611,7 +782,7 @@ done:
     return equal;
 }
 
-static bool make_verified_backup(struct dopen_pfs3fs *fs, const char *directory,
+static bool make_verified_backup(struct fusepfs3 *fs, const char *directory,
                                  char *message, size_t message_size)
 {
     const char *leaf = strrchr(fs->image_path, '/');
@@ -636,7 +807,7 @@ static bool make_verified_backup(struct dopen_pfs3fs *fs, const char *directory,
                  fs->backup_path) >= (int)sizeof(temporary_path)) {
         snprintf(message, message_size, "temporary backup path is too long"); return false;
     }
-    source = open(fs->image_path, O_RDONLY | O_CLOEXEC);
+    source = fcntl(fileno(fs->image.fp), F_DUPFD_CLOEXEC, 0);
     destination = open(temporary_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (source < 0 || destination < 0) goto done;
     if (!copy_all(source, destination) || fsync(destination) != 0 ||
@@ -708,19 +879,27 @@ static int probe_image(const char *path)
     return 1;
 }
 
-static void usage(const char *program)
+static void usage(FILE *stream, const char *program)
 {
-    fprintf(stderr,
-        "DOpen PFS3 mount helper 1.0.1 (libPFS3 0.14.0)\n"
+    fprintf(stream,
+        "FUSEpfs3 0.17.0-dev3 (libPFS3 0.17.0-dev3)\n"
         "Usage:\n"
         "  %s --probe IMAGE\n"
-        "  %s --image IMAGE --mountpoint DIR [--read-only] [--partition N]\n"
-        "     [--backup-dir DIR | --no-backup]\n", program, program);
+        "  %s [OPTIONS] IMAGE MOUNTPOINT\n"
+        "\n"
+        "Options:\n"
+        "  --read-only       mount read-only (default)\n"
+        "  --read-write      enable writes; requires a verified backup\n"
+        "  --partition N     mount RDB partition index N\n"
+        "  --backup-dir DIR  create and verify a backup before writing\n"
+        "  --no-backup       skip backup for a disposable test copy\n"
+        "  --help            show this help\n"
+        "  --version         show the version\n", program, program);
 }
 
 int main(int argc, char **argv)
 {
-    struct dopen_pfs3fs fs;
+    struct fusepfs3 fs;
     struct pfs3_error error = {{0}};
     char *image = NULL, *mountpoint = NULL, *backup_dir = NULL;
     bool probe = false, skip_backup = false;
@@ -729,14 +908,14 @@ int main(int argc, char **argv)
     char single_thread_option[] = "-s";
     char option_marker[] = "-o";
     char read_only_options[] =
-        "ro,auto_unmount,default_permissions,fsname=DOpen-PFS3";
+        "ro,auto_unmount,default_permissions,fsname=FUSEpfs3";
     char writable_options[] =
-        "rw,auto_unmount,default_permissions,fsname=DOpen-PFS3";
+        "rw,auto_unmount,default_permissions,fsname=FUSEpfs3";
     int partition = -1;
     int fuse_argc;
     char *fuse_argv[9];
     memset(&fs, 0, sizeof(fs));
-    fs.lock_fd = -1; fs.uid = getuid(); fs.gid = getgid();
+    fs.uid = getuid(); fs.gid = getgid(); fs.read_only = true;
     pthread_mutex_init(&fs.mutex, NULL);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--probe") == 0 && i + 1 < argc) { probe = true; image = argv[++i]; }
@@ -746,10 +925,17 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-backup") == 0) skip_backup = true;
         else if (strcmp(argv[i], "--partition") == 0 && i + 1 < argc) partition = atoi(argv[++i]);
         else if (strcmp(argv[i], "--read-only") == 0) fs.read_only = true;
-        else { usage(argv[0]); return 2; }
+        else if (strcmp(argv[i], "--read-write") == 0) fs.read_only = false;
+        else if (strcmp(argv[i], "--help") == 0) { usage(stdout, argv[0]); return 0; }
+        else if (strcmp(argv[i], "--version") == 0) {
+            puts("FUSEpfs3 0.17.0-dev3 (libPFS3 0.17.0-dev3)"); return 0;
+        }
+        else if (argv[i][0] != '-' && image == NULL) image = argv[i];
+        else if (argv[i][0] != '-' && mountpoint == NULL) mountpoint = argv[i];
+        else { usage(stderr, argv[0]); return 2; }
     }
     if (probe && image != NULL) return probe_image(image);
-    if (image == NULL || mountpoint == NULL) { usage(argv[0]); return 2; }
+    if (image == NULL || mountpoint == NULL) { usage(stderr, argv[0]); return 2; }
     if (skip_backup && backup_dir != NULL) {
         fprintf(stderr, "error: choose either --backup-dir or --no-backup\n"); return 2;
     }
@@ -759,21 +945,16 @@ int main(int argc, char **argv)
     if (snprintf(fs.image_path, sizeof(fs.image_path), "%s", image) >= (int)sizeof(fs.image_path)) {
         fprintf(stderr, "error: image path is too long\n"); return 1;
     }
-    fs.lock_fd = open(image, fs.read_only ? O_RDONLY | O_CLOEXEC : O_RDWR | O_CLOEXEC);
-    if (fs.lock_fd < 0 || flock(fs.lock_fd, (fs.read_only ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) {
-        fprintf(stderr, "error: image is already mounted or in use\n"); return 1;
-    }
-    if (!fs.read_only) {
-        if (!skip_backup &&
-            (backup_dir == NULL || !make_verified_backup(&fs, backup_dir, message, sizeof(message)))) {
-            fprintf(stderr, "error: %s\n", backup_dir == NULL ?
-                    "writable mount requires --backup-dir" : message); return 1;
-        }
-        if (!pfs3_image_open_rw(&fs.image, image, &error)) {
-            fprintf(stderr, "error: %s\n", error.message); return 1;
-        }
-    } else if (!pfs3_image_open(&fs.image, image, &error)) {
+    if (!(fs.read_only ? pfs3_image_open(&fs.image, image, &error)
+                        : pfs3_image_open_rw(&fs.image, image, &error))) {
         fprintf(stderr, "error: %s\n", error.message); return 1;
+    }
+    if (fs.image.recovered) fprintf(stderr, "Recovered interrupted transaction before mounting.\n");
+    if (!fs.read_only && !skip_backup &&
+        (backup_dir == NULL || !make_verified_backup(&fs, backup_dir, message, sizeof(message)))) {
+        fprintf(stderr, "error: %s\n", backup_dir == NULL ?
+                "writable mount requires --backup-dir" : message);
+        pfs3_image_close(&fs.image); return 1;
     }
     if (partition >= 0) {
         fs.options.partition_set = true;
@@ -781,6 +962,10 @@ int main(int argc, char **argv)
     }
     if (!pfs3_volume_open(&fs.volume, &fs.image, &fs.options, &error)) {
         fprintf(stderr, "error: %s\n", error.message);
+        pfs3_image_close(&fs.image); return 1;
+    }
+    if (!fs.read_only && (fs.volume.large_file || (fs.volume.root.options & PFS3_MODE_INDEXING))) {
+        fprintf(stderr, "error: this volume requires read-only access (large files or indexed directories)\n");
         pfs3_image_close(&fs.image); return 1;
     }
     fuse_argc = 0;
@@ -792,7 +977,7 @@ int main(int argc, char **argv)
         ? read_only_options : writable_options;
     fuse_argv[fuse_argc++] = mountpoint;
     fuse_argv[fuse_argc] = NULL;
-    fprintf(stdout, "DOpen PFS3 %s mount: %s (%s)%s%s\n",
+    fprintf(stdout, "FUSEpfs3 %s mount: %s (%s)%s%s\n",
             fs.read_only ? "read-only" : "writable", image,
             fs.volume.root.volume_name,
             fs.read_only ? "" : (skip_backup ? "\nBackup: skipped for disposable test copy" : "\nVerified backup: "),

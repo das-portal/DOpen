@@ -18,7 +18,7 @@ void dopen_pfs3_manager_free(DOpenPFS3Manager *manager);
 
 gboolean dopen_pfs3_is_image(GFile *file);
 
-/* Double/right click path: browse read-only, asking only when an RDB has
+/* Double/right click path: open with a verified backup by default, asking only when an RDB has
  * several PFS3 partitions. */
 gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager,
                            GFile *image,

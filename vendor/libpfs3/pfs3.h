@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define PFS3_LINUX_VERSION "0.14.0-qualification-suite"
+#define PFS3_LINUX_VERSION "0.17.0-dev3"
 
 #define PFS3_MAX_PARTITIONS 128
 #define PFS3_MAX_NAME 108
@@ -28,6 +28,7 @@
 #define PFS3_MODE_EXTROVING        0x00000200u
 #define PFS3_MODE_LONGFN           0x00000400u
 #define PFS3_MODE_LARGEFILE        0x00000800u
+#define PFS3_MODE_INDEXING         0x00002000u
 
 #define PFS3_ANODE_ROOTDIR 5u
 
@@ -35,11 +36,17 @@ struct pfs3_error {
     char message[512];
 };
 
+struct pfs3_storage;
+
 struct pfs3_image {
     FILE *fp;
     uint64_t size_bytes;
     bool writable;
     char path[PFS3_MAX_PATH];
+    /* Private storage state: rebuild ALL library consumers (ABI 1). */
+    struct pfs3_storage *storage;
+    bool poisoned;
+    bool recovered;
 };
 
 struct pfs3_partition {
@@ -160,6 +167,10 @@ bool pfs3_validate_file(struct pfs3_volume *volume,
  * Never write an image concurrently with Amiberry or another process. */
 bool pfs3_lab_format(const char *path, uint64_t size_bytes, const char *volume_name,
                      struct pfs3_error *error);
+/* Exact ranges on an existing regular file. Serialize calls per volume.
+ * Reads crossing EOF fail. Write in bounded chunks, each committed separately. */
+bool pfs3_read_range(struct pfs3_volume *, const char *, uint64_t, void *, size_t, struct pfs3_error *);
+bool pfs3_write_range(struct pfs3_volume *, const char *, uint64_t, const void *, size_t, struct pfs3_error *);
 bool pfs3_read_file(struct pfs3_volume *volume, const char *path,
                     uint8_t **data, size_t *size, struct pfs3_error *error);
 bool pfs3_write_file(struct pfs3_volume *volume, const char *path,
@@ -175,6 +186,10 @@ bool pfs3_remove_object(struct pfs3_volume *volume, const char *path, bool recur
                         struct pfs3_error *error);
 bool pfs3_rename_object(struct pfs3_volume *volume, const char *old_path,
                         const char *new_path, struct pfs3_error *error);
+/* Atomic replacement; the legacy rename function remains no-replace. */
+bool pfs3_rename_replace(struct pfs3_volume *volume, const char *old_path,
+                         const char *new_path, bool replace,
+                         struct pfs3_error *error);
 bool pfs3_set_comment(struct pfs3_volume *volume, const char *path,
                       const char *comment, struct pfs3_error *error);
 bool pfs3_set_protection(struct pfs3_volume *volume, const char *path,

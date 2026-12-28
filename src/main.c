@@ -1745,7 +1745,7 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     window = gtk_application_window_new(application);
     state->window = window;
-    gtk_window_set_title(GTK_WINDOW(window), "Directory Open 1.0.1");
+    gtk_window_set_title(GTK_WINDOW(window), "Directory Open 1.0.2");
     gtk_widget_add_css_class(window, "dopen-window");
     gtk_window_set_default_size(GTK_WINDOW(window), window_width, window_height);
     g_object_set_data_full(G_OBJECT(window),
@@ -1758,7 +1758,7 @@ on_activate(GtkApplication *application, gpointer user_data)
                      state);
 
     header = gtk_header_bar_new();
-    title = gtk_label_new("Directory Open 1.0.1");
+    title = gtk_label_new("Directory Open 1.0.2");
     gtk_widget_add_css_class(title, "title");
     gtk_widget_set_margin_top(title, 4);
     gtk_widget_set_margin_bottom(title, 4);

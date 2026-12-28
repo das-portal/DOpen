@@ -1,7 +1,7 @@
 project(
   'dopen',
   'c',
-  version: '1.0.1',
+  version: '1.0.2',
   default_options: [
     'c_std=c11',
     'warning_level=3',
@@ -11,7 +11,7 @@ project(
 
 gtk = dependency('gtk4', version: '>=4.10')
 gdk_pixbuf = dependency('gdk-pixbuf-2.0')
-fuse3 = dependency('fuse3', version: '>=3.10')
+fuse3 = dependency('fuse3', version: '>=3.14')
 threads = dependency('threads')
 pfs3_include = include_directories('vendor/libpfs3')
 
@@ -31,6 +31,7 @@ executable(
     'src/pfs3fs.c',
     'vendor/libpfs3/pfs3.c',
     'vendor/libpfs3/pfs3_write.c',
+    'vendor/libpfs3/pfs3_transaction.c',
   ),
   include_directories: pfs3_include,
   dependencies: [fuse3, threads],
