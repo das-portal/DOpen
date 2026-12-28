@@ -68,6 +68,7 @@ install_data(
   'CUSTOM-BUTTON-MACROS.txt',
   'COPYING',
   'PFS3-MOUNTING.md',
+  'AUDIT-1.0.2.md',
   'vendor/libpfs3/NOTICE',
   'vendor/libpfs3/LICENSE',
   install_dir: join_paths(get_option('datadir'), 'doc', 'dopen'),

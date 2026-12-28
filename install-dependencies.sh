@@ -4,7 +4,7 @@ set -euo pipefail
 printf '%s\n' 'Installing Directory Open build and core feature dependencies…'
 sudo apt update
 sudo apt install -y \
-  build-essential meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 \
+  build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 \
   fuse3 curl ca-certificates rsync
 
 # Install the standard optional tools when their package names are available on

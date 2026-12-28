@@ -19,7 +19,7 @@ jobs:
         run: |
           docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/src" -w /src "${{ matrix.image }}" bash -ec '
             apt-get update
-            apt-get install -y --no-install-recommends build-essential meson ninja-build libgtk-4-dev libfuse3-dev pkg-config fuse3 python3 xvfb xauth dbus-x11
+            apt-get install -y --no-install-recommends build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config fuse3 python3 xvfb xauth dbus-x11
             bash package-deb.sh
             dpkg -i dist/*.deb
             dopen-pfs3fs --version | grep 0.17.0-dev3
@@ -29,7 +29,7 @@ jobs:
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: dopen-1.0.2-${{ matrix.target }}
+          name: dopen-1.0.2-dev2-${{ matrix.target }}
           path: dist/
   mounted:
     runs-on: ubuntu-24.04
@@ -48,6 +48,8 @@ jobs:
           make -C upstream -j2 pfs3rw pfs3tool extras/pfs3check-0.15.0/build/pfs3check
           cp build/dopen-pfs3fs upstream/fusepfs3
           cc -std=c11 -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
+          cc -std=c11 -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
+          timeout 60 xvfb-run -a dbus-run-session build/operations-regression
           export XDG_DATA_HOME="$(mktemp -d)"
           export XDG_CONFIG_HOME="$(mktemp -d)"
           python3 -c 'import upstream.gui.hdf as h; h.create("test.hdf",[("Work",64,False)])'

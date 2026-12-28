@@ -1,5 +1,20 @@
 # Directory Open changelog
 
+## 1.0.2~dev2 — LibPFS3 integration and audit
+
+- Bundle LibPFS3 0.17.0-dev3 and its FUSE helper, including strict path parsing,
+  write transactions, image locking and large HDF support.
+- Default to writable mounts of writable images, with a verified backup.
+  Optional read-only and disposable-copy modes remain available.
+- Mount lifecycle, pending cancellation, recovery and duplicate image detection
+  hardened.
+- Fixed recursive move across filesystems, unsafe overlapping transfers,
+  failed sidecar rollback and undo recovery file retention.
+- Build and install-test packages for Ubuntu 24.04/elementary x64 and Debian
+  13 amd64/arm64 with automatically resolved runtime dependencies.
+- Development build only: use disposable images. Never mount the same image
+  writable in DOpen and an emulator concurrently.
+
 ## 1.0.1 ToolTypes save compatibility fix
 
 - Fixed source builds selecting an older installed `dopen-icon-helper` from

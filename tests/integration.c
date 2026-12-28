@@ -1,7 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include <gtk/gtk.h>
+#include <linux/magic.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <glib/gstdio.h>
+#include "pfs3_mount.h"
 static gboolean fail_sidecar(GFile *src,GFile *dst,GFileCopyFlags flags,
  GCancellable *cancel,GFileProgressCallback cb,gpointer data,GError **error)
 {
@@ -20,7 +23,9 @@ int main(int argc,char **argv)
 {
     gtk_init();
     g_assert_cmpint(argc,==,2);
+    g_autoptr(GFile) image = g_file_new_for_commandline_arg(argv[1]);
     char *tmp = g_dir_make_tmp("dopen-test-XXXXXX",NULL);
+    g_assert_nonnull(tmp);
     g_assert_cmpint(g_chdir(tmp),==,0);
     DOpenOperationContext ctx = {0};
     ConflictState conflicts = {0};
@@ -29,6 +34,8 @@ int main(int argc,char **argv)
     g_assert_cmpint(g_mkdir("drawer",0700),==,0);
     g_assert_cmpint(symlink("drawer","alias"),==,0);
     g_assert_true(transfer_overlaps(g_file_new_for_path("drawer"),g_file_new_for_path("alias/subdir"),TRUE));
+    g_assert_true(g_file_set_contents("drawer/inside","test",-1,NULL));
+    g_assert_true(transfer_overlaps(g_file_new_for_path("alias/inside"),g_file_new_for_path("drawer"),FALSE));
     g_assert_true(g_file_set_contents("source","original",-1,NULL));
     g_assert_true(g_file_set_contents("source.uaem","meta",-1,NULL));
     GFile *source = g_file_new_for_path("source"), *dest = g_file_new_for_path("dest");
@@ -45,8 +52,13 @@ int main(int argc,char **argv)
     DOpenLister *left = dopen_lister_new("Left",tmp,FALSE,NULL,NULL);
     DOpenLister *right = dopen_lister_new("Right",tmp,FALSE,NULL,NULL);
     AmiDrives *drives = ami_drives_new(window,NULL,NULL);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_append(GTK_BOX(box), ami_drives_get_widget(drives));
+    gtk_box_append(GTK_BOX(box), dopen_lister_get_widget(left));
+    gtk_box_append(GTK_BOX(box), dopen_lister_get_widget(right));
+    gtk_window_set_child(window, box);
+    gtk_window_present(window);
     DOpenPFS3Manager *m = dopen_pfs3_manager_new(window,left,right,drives);
-    GFile *image = g_file_new_for_path(argv[1]);
     g_assert_true(dopen_pfs3_browse(m,image,left));
     gint64 until = g_get_monotonic_time()+30*G_TIME_SPAN_SECOND;
     GFile *dir = NULL;
@@ -59,13 +71,26 @@ int main(int argc,char **argv)
     }
     g_assert_nonnull(dir);
     g_assert_cmpstr(g_file_peek_path(dir),!=,tmp);
+    struct statfs fs;
+    g_assert_cmpint(statfs(g_file_peek_path(dir), &fs), ==, 0);
+    g_assert_cmpuint(fs.f_type, ==, FUSE_SUPER_MAGIC);
     g_assert_false(dopen_lister_is_read_only(left));
     GFile *file = g_file_get_child(dir,"DOpenTest");
     g_assert_true(copy_tree_to(dest,file,G_FILE_COPY_NONE,&error));
-    g_assert_true(dopen_pfs3_browse(m,image,right));
-    g_assert_true(g_file_equal(dir,dopen_lister_get_current_dir(right)));
+    g_assert_no_error(error);
+    g_clear_pointer(&contents, g_free);
+    g_assert_true(g_file_load_contents(file,NULL,&contents,NULL,NULL,&error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(contents,==,"original");
+    g_assert_cmpint(symlink(g_file_peek_path(image), "same-image.hdf"), ==, 0);
+    g_autoptr(GFile) alias = g_file_new_for_path("same-image.hdf");
+    g_assert_true(dopen_pfs3_browse(m,alias,right));
+    g_autoptr(GFile) right_dir = dopen_lister_get_current_dir(right);
+    g_assert_true(g_file_equal(dir,right_dir));
     g_assert_true(dopen_pfs3_unmount_all(m));
+    g_assert_false(g_file_query_exists(dir,NULL));
     dopen_pfs3_manager_free(m);
+    gtk_window_destroy(window);
     g_print("PASS GTK writable mount, copy, second pane reuse and eject\n");
     return 0;
 }

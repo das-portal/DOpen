@@ -6,8 +6,9 @@ remains a native Linux application. It also understands Amiga-oriented files,
 metadata and named locations without requiring Linux users to adopt an Amiga
 workflow.
 
-This is a source test build for 64-bit Raspberry Pi OS Trixie and compatible
-Debian 13 arm64/x86-64 systems.
+This development build targets Ubuntu 24.04 (elementary OS 8), Debian 13
+and 64-bit Raspberry Pi OS Trixie. See the development branch workflow
+for installer artifacts and test status.
 
 ## PFS3 in 1.0.2
 

@@ -350,6 +350,9 @@ copy_tree_to(GFile *source,
              GFileCopyFlags flags,
              GError **error)
 {
+    g_autoptr(GError) local_error = NULL;
+    if (error == NULL)
+        error = &local_error;
     GFileType type = g_file_query_file_type(source,
                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                              NULL);
@@ -478,6 +481,10 @@ move_tree_to(GFile *source,
     if (type != G_FILE_TYPE_DIRECTORY ||
         (!g_error_matches(move_error, G_IO_ERROR, G_IO_ERROR_WOULD_RECURSE) &&
          !g_error_matches(move_error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))) {
+        if (destination_must_be_preserved != NULL &&
+            (g_file_query_exists(target, NULL) ||
+             !g_file_query_exists(source, NULL)))
+            *destination_must_be_preserved = TRUE;
         g_propagate_error(error, g_steal_pointer(&move_error));
         return FALSE;
     }
@@ -502,14 +509,22 @@ move_tree_to(GFile *source,
 static gboolean
 delete_tree_file(GFile *file, GError **error)
 {
-    GFileType type;
+    g_autoptr(GError) local_error = NULL;
+    g_autoptr(GFileInfo) file_info = NULL;
+    if (error == NULL)
+        error = &local_error;
 
-    if (!g_file_query_exists(file, NULL))
-        return TRUE;
-
-    type = g_file_query_file_type(file,
-                                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
-                                  NULL);
+    file_info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
+                                 G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                 NULL, error);
+    if (file_info == NULL) {
+        if (g_error_matches(*error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
+            g_clear_error(error);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    GFileType type = g_file_info_get_file_type(file_info);
     if (type == G_FILE_TYPE_DIRECTORY) {
         g_autoptr(GFileEnumerator) enumerator = g_file_enumerate_children(
             file,
@@ -719,6 +734,7 @@ typedef struct {
     char *path;
     char *other_path;
     char *signature;
+    gboolean preserve_backup;
 } UndoAction;
 
 typedef struct {
@@ -732,7 +748,7 @@ undo_action_free(UndoAction *action)
     if (action == NULL)
         return;
     if (action->type == UNDO_RESTORE_BACKUP &&
-        action->other_path != NULL) {
+        !action->preserve_backup && action->other_path != NULL) {
         g_autoptr(GFile) backup = g_file_new_for_path(action->other_path);
         delete_tree_file(backup, NULL);
     }
@@ -858,12 +874,16 @@ backup_file_for_undo(DOpenOperationContext *ctx,
 static gboolean
 restore_backup_now(GFile *backup, GFile *target, GError **error)
 {
-    if (g_file_query_exists(target, NULL) &&
-        !delete_tree_file(target, error))
-        return FALSE;
-    if (!copy_tree_to(backup, target, G_FILE_COPY_NONE, error))
-        return FALSE;
-    return delete_tree_file(backup, error);
+    TransferProgress *saved_progress = active_progress;
+    gboolean restored;
+    /* A cancelled transfer must not cancel its own recovery. */
+    active_progress = NULL;
+    restored = delete_tree_file(target, error) &&
+               copy_tree_to(backup, target, G_FILE_COPY_NONE, error);
+    if (restored)
+        restored = delete_tree_file(backup, error);
+    active_progress = saved_progress;
+    return restored;
 }
 
 static const char *const compound_extensions[] = {
@@ -1101,32 +1121,42 @@ typedef enum {
     TRANSFER_FAILED
 } TransferResult;
 
-/* Compare directory identities as well as names. A symlinked destination
- * parent or a case alias on PFS3 can hide a recursive transfer. */
+/* Follow the actual parent chain, including aliases through symbolic
+ * links and case-insensitive filesystems. Fail closed if it is unreadable. */
 static gboolean
-transfer_overlaps(GFile *source, GFile *target, gboolean directory)
+parent_chain_contains(const char *path, const struct stat *ancestor)
 {
-    if (directory && (g_file_has_prefix(target, source) ||
-                      g_file_has_prefix(source, target))) return TRUE;
-    g_autofree char *src = g_file_get_path(source);
-    g_autofree char *dst = g_file_get_path(target);
-    struct stat a, b;
-    if (!src || !dst || lstat(src, &a)) return FALSE;
-    if (lstat(dst, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
-        return TRUE;
-    if (!directory) return FALSE;
-    g_autofree char *parent = g_path_get_dirname(dst);
+    struct stat current, above;
+    g_autofree char *parent = g_path_get_dirname(path);
     for (unsigned i = 0; i < 1024; i++) {
-        if (stat(parent, &b)) return TRUE;
-        if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) return TRUE;
-        struct stat above;
+        if (stat(parent, &current)) return TRUE;
+        if (ancestor->st_dev == current.st_dev &&
+            ancestor->st_ino == current.st_ino) return TRUE;
         g_autofree char *up = g_build_filename(parent, "..", NULL);
         if (stat(up, &above)) return TRUE;
-        if (above.st_dev == b.st_dev && above.st_ino == b.st_ino) return FALSE;
+        if (above.st_dev == current.st_dev &&
+            above.st_ino == current.st_ino) return FALSE;
         g_free(parent);
         parent = g_steal_pointer(&up);
     }
     return TRUE;
+}
+
+static gboolean
+transfer_overlaps(GFile *source, GFile *target, gboolean directory)
+{
+    if (g_file_has_prefix(source, target) ||
+        (directory && g_file_has_prefix(target, source))) return TRUE;
+    g_autofree char *src = g_file_get_path(source);
+    g_autofree char *dst = g_file_get_path(target);
+    struct stat a, b;
+    if (!src || !dst || lstat(src, &a)) return TRUE;
+    if (lstat(dst, &b) == 0) {
+        if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) return TRUE;
+        if (S_ISDIR(b.st_mode) && parent_chain_contains(src, &b))
+            return TRUE;
+    } else if (errno != ENOENT) return TRUE;
+    return directory && parent_chain_contains(dst, &a);
 }
 
 /* Detach the recovery workspace from automatic shutdown cleanup. */
@@ -1138,6 +1168,26 @@ retain_transfer_backups(DOpenOperationContext *ctx, GError **error)
             g_prefix_error(error, "Recovery files retained in %s. ", ctx->undo_backup_root);
         g_clear_pointer(&ctx->undo_backup_root, g_free);
     }
+}
+
+static gboolean
+query_entry_exists(GFile *file, gboolean *exists, GError **error)
+{
+    g_autoptr(GError) query_error = NULL;
+    g_autoptr(GFileInfo) info = NULL;
+    *exists = FALSE;
+    if (file == NULL) return TRUE;
+    info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
+                             G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                             NULL, &query_error);
+    if (info != NULL) {
+        *exists = TRUE;
+        return TRUE;
+    }
+    if (g_error_matches(query_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND))
+        return TRUE;
+    g_propagate_error(error, g_steal_pointer(&query_error));
+    return FALSE;
 }
 
 static TransferResult
@@ -1156,8 +1206,8 @@ transfer_one_to_target(DOpenOperationContext *ctx,
     g_autoptr(GFile) target_sidecar = NULL;
     g_autoptr(GFile) backup_main = NULL;
     g_autoptr(GFile) backup_sidecar = NULL;
-    gboolean source_has_sidecar = source_sidecar != NULL &&
-                                  g_file_query_exists(source_sidecar, NULL);
+    gboolean source_has_sidecar = FALSE;
+    gboolean attempted_sidecar = FALSE;
     gboolean target_had_main;
     gboolean target_had_sidecar;
     gboolean target_conflict;
@@ -1205,9 +1255,10 @@ transfer_one_to_target(DOpenOperationContext *ctx,
     }
 
     target_sidecar = uaem_sidecar_for(target);
-    target_had_main = g_file_query_exists(target, NULL);
-    target_had_sidecar = target_sidecar != NULL &&
-                         g_file_query_exists(target_sidecar, NULL);
+    if (!query_entry_exists(source_sidecar, &source_has_sidecar, error) ||
+        !query_entry_exists(target, &target_had_main, error) ||
+        !query_entry_exists(target_sidecar, &target_had_sidecar, error))
+        return TRANSFER_FAILED;
     target_conflict = target_had_main || target_had_sidecar;
 
     choice = target_conflict
@@ -1271,6 +1322,7 @@ transfer_one_to_target(DOpenOperationContext *ctx,
     }
 
     if (source_has_sidecar && target_sidecar != NULL) {
+        attempted_sidecar = TRUE;
         gboolean sidecar_ok = move
             ? g_file_move(source_sidecar,
                           target_sidecar,
@@ -1283,8 +1335,14 @@ transfer_one_to_target(DOpenOperationContext *ctx,
                            target_sidecar,
                            G_FILE_COPY_NONE,
                            error);
-        if (!sidecar_ok)
+        if (!sidecar_ok) {
+            if (move && (g_file_query_exists(target_sidecar, NULL) ||
+                         !g_file_query_exists(source_sidecar, NULL))) {
+                retain_transfer_backups(ctx, error);
+                return TRANSFER_FAILED;
+            }
             goto rollback_after_main;
+        }
     }
 
     target_path = g_file_get_path(target);
@@ -1352,7 +1410,11 @@ rollback_after_main:
     if (move) {
         gboolean preserve = FALSE;
         g_autoptr(GError) rollback_error = NULL;
-        if (!move_tree_to(target, source, &preserve, &rollback_error)) {
+        TransferProgress *saved_progress = active_progress;
+        active_progress = NULL;
+        gboolean rolled_back = move_tree_to(target, source, &preserve, &rollback_error);
+        active_progress = saved_progress;
+        if (!rolled_back) {
             if (error && *error)
                 g_prefix_error(error, "Main item retained at the destination. Rollback failed (%s). ",
                                rollback_error ? rollback_error->message : "unknown error");
@@ -1368,13 +1430,25 @@ rollback:
     }
     if (backup_main == NULL)
         delete_tree_file(target, NULL);
-    if (target_sidecar != NULL && backup_sidecar == NULL)
+    if (attempted_sidecar && target_sidecar != NULL && backup_sidecar == NULL)
         delete_tree_file(target_sidecar, NULL);
     if (backup_main && !restore_backup_now(backup_main, target, NULL))
         retain_transfer_backups(ctx, error);
-    if (backup_sidecar && target_sidecar &&
-        !restore_backup_now(backup_sidecar, target_sidecar, NULL))
-        retain_transfer_backups(ctx, error);
+    if (backup_sidecar && target_sidecar) {
+        gboolean restored;
+        if (attempted_sidecar)
+            restored = restore_backup_now(backup_sidecar, target_sidecar, NULL);
+        else {
+            /* Another writer may have created a new sidecar during the
+             * main transfer. Restore without overwriting it. */
+            TransferProgress *saved_progress = active_progress;
+            active_progress = NULL;
+            restored = copy_tree_to(backup_sidecar, target_sidecar, G_FILE_COPY_NONE, NULL);
+            if (restored) restored = delete_tree_file(backup_sidecar, NULL);
+            active_progress = saved_progress;
+        }
+        if (!restored) retain_transfer_backups(ctx, error);
+    }
     return TRANSFER_FAILED;
 }
 
@@ -2398,8 +2472,19 @@ do_undo(DOpenOperationContext *ctx)
     label = g_strdup(entry->label);
     for (gint i = (gint)entry->actions->len - 1; i >= 0; i--) {
         UndoAction *action = g_ptr_array_index(entry->actions, (guint)i);
-        if (!undo_action_execute(action, &error))
+        if (!undo_action_execute(action, &error)) {
+            for (guint j = 0; j < entry->actions->len; j++) {
+                UndoAction *remaining = g_ptr_array_index(entry->actions, j);
+                if (remaining->type == UNDO_RESTORE_BACKUP) {
+                    remaining->preserve_backup = TRUE;
+                    if (error != NULL)
+                        g_prefix_error(&error, "Undo backup retained at %s. ",
+                                       remaining->other_path);
+                }
+            }
+            retain_transfer_backups(ctx, &error);
             break;
+        }
         g_ptr_array_remove_index(entry->actions, (guint)i);
         completed++;
     }
