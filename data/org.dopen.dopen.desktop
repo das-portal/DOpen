@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Directory Open
+GenericName=Dual-pane File Manager
+Comment=Fast GTK4 dual-pane file manager with writable PFS3 HDF support
+Exec=dopen
+TryExec=dopen
+Icon=dopen
+Terminal=false
+Categories=Utility;FileManager;GTK;
+Keywords=files;folders;dual pane;cloud;rclone;Amiga;DOpus;archive;HDF;PFS3;
+StartupNotify=true

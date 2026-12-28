@@ -1,0 +1,426 @@
+DIRECTORY OPEN — THE BUTTON BANK COOKBOOK
+=========================================
+
+This is not a list of boring shortcuts. It is a collection of practical,
+copy-and-paste operations designed around DOpen's two-lister workflow.
+
+Right-click a Custom button to set its label and command.
+Drag any button onto another to swap their functions. Colours belong to the
+physical position, so rearranging commands does not scramble the button bank.
+
+
+MACRO PLACEHOLDERS
+------------------
+%f  First selected file or drawer, shell-quoted
+%F  All selected files and drawers, each shell-quoted
+%d  Active lister drawer, shell-quoted
+%D  Opposite lister drawer, shell-quoted
+%n  First selected item's filename only, shell-quoted
+%%  A literal percent sign
+
+Shell commands are executed by /bin/sh. Every shell recipe below is written for POSIX sh. Internal dopen: commands are dispatched directly by Directory Open.
+
+
+
+SHIPPED DEFAULT CUSTOM BUTTONS
+------------------------------
+A fresh package installation starts with these six commands. Existing
+~/.config/dopen/buttons.ini files are never overwritten. Commands beginning
+with dopen: call a built-in DOpen action rather than /bin/sh.
+
+Label: Create SHA256
+Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename -- "$f"); stem=${base%.*}; out="$dir/${stem}-SHA.txt"; (cd -- "$dir" && sha256sum -- "$base") > "$out"; notify-send 'DOpen SHA-256' "Created ${stem}-SHA.txt"
+
+Label: Verify SHA256
+Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); tmp=$(mktemp); (cd -- "$dir" && sha256sum -c -- "$base") >"$tmp" 2>&1; rc=$?; if command -v zenity >/dev/null 2>&1; then zenity --text-info --title='DOpen SHA-256 Verification' --width=620 --height=320 --filename="$tmp"; else xdg-open "$tmp"; fi; rm -f "$tmp"; exit $rc
+
+Label: Convert to FLAC
+Command: mkdir -p %d/FLAC; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn %d/FLAC/"$(basename "${f%.*}").flac"; done; notify-send 'DOpen' 'FLAC conversion complete'
+
+Label: Convert to MP3
+Command: mkdir -p %d/MP3; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn -q:a 2 %d/MP3/"$(basename "${f%.*}").mp3"; done; notify-send 'DOpen' 'MP3 conversion complete'
+
+Label: Protect
+Command: dopen:protect
+
+Label: ToolTypes
+Command: dopen:tooltypes
+
+THE "INSTALL THESE FIRST" TOOLBOX
+---------------------------------
+Most recipes use ordinary Debian packages. Install the full creative toolbox:
+
+sudo apt install zenity wl-clipboard imagemagick ffmpeg mediainfo exiftool \
+  optipng jpegoptim jdupes rsync lhasa p7zip-full tree jq python3 \
+  ghostscript poppler-utils tesseract-ocr libnotify-bin
+
+Optional extras:
+
+sudo apt install gimp audacity vlc pandoc webp
+
+Package names can differ on non-Debian systems. DOpen itself does not require
+these tools; only the matching custom buttons do.
+
+
+A MIND-BLOWING 16-BUTTON STARTER BANK
+-------------------------------------
+These sixteen make an excellent first custom bank. They are deliberately a mix
+of navigation, inspection, creativity, safety and Amiga-aware operations.
+
+1. Label: Command Centre
+Command: x-terminal-emulator --working-directory=%d
+
+2. Label: Copy Paths
+Command: printf '%s\n' %F | wl-copy && notify-send 'DOpen' 'Selected paths copied'
+
+3. Label: Smart Compare
+Command: x-terminal-emulator -e sh -c 'diff -qr %d %D | less; printf "\nPress Enter..."; read x'
+
+4. Label: Sync Preview
+Command: x-terminal-emulator -e sh -c 'rsync -avn --delete %d/ %D/; printf "\nDRY RUN ONLY — Press Enter..."; read x'
+
+5. Label: Contact Sheet
+Command: out=%d/contact-sheet.jpg; magick montage %F -auto-orient -thumbnail '240x180>' -geometry '240x180+8+8' -tile 4x -background '#202020' -fill white -label '%f' "$out" && xdg-open "$out"
+
+6. Label: Media Report
+Command: out=%d/MEDIA-REPORT.txt; { printf 'DOPEN MEDIA REPORT\n==================\n\n'; for f in %F; do printf '\n--- %s ---\n' "$f"; mediainfo "$f"; done; } > "$out" && xdg-open "$out"
+
+7. Label: Instant Gallery
+Command: out=%d/DOPEN-GALLERY.html; python3 -c 'import html,sys,os; fs=sys.argv[2:]; o=sys.argv[1]; h=["<meta charset=utf-8><style>body{background:#181818;color:#eee;font-family:sans-serif}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}figure{margin:0;background:#282828;padding:10px}img{width:100%;height:180px;object-fit:contain}figcaption{overflow-wrap:anywhere}</style><h1>DOpen Gallery</h1><main>"]; h += [f"<figure><a href={html.escape(os.path.basename(f),quote=True)!r}><img src={html.escape(os.path.basename(f),quote=True)!r}></a><figcaption>{html.escape(os.path.basename(f))}</figcaption></figure>" for f in fs]; open(o,"w").write("".join(h)+"</main>")' "$out" %F && xdg-open "$out"
+
+8. Label: Make GIF
+Command: out=%d/dopen-animation.gif; magick -delay 12 -loop 0 %F -resize '1280x720>' "$out" && xdg-open "$out"
+
+9. Label: Archive Anything
+Command: name=$(zenity --entry --title='Create archive' --text='Archive name:' --entry-text='DOpen-Archive.zip') || exit 0; cd %d && 7z a "$name" %F && notify-send 'DOpen' "Created $name"
+
+10. Label: Create SHA256
+Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename -- "$f"); stem=${base%.*}; out="$dir/${stem}-SHA.txt"; (cd -- "$dir" && sha256sum -- "$base") > "$out" && xdg-open "$out"
+
+Use: select one file. For `binme.txt`, this creates `binme-SHA.txt` in the same drawer. The manifest stores the original filename, not its full path, so it remains portable with the file.
+
+10A. Label: Verify SHA256
+Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); result=$(cd -- "$dir" && sha256sum -c -- "$base" 2>&1); rc=$?; { printf '%s\n\n' "$result"; if [ $rc -eq 0 ]; then printf 'All checks passed.\n'; else printf 'Verification failed.\n'; fi; } | zenity --text-info --title='DOpen SHA-256 Verification' --width=620 --height=320; exit $rc
+
+Use: select the matching `-SHA.txt` file and press Verify SHA256. This version does not depend on `x-terminal-emulator`; it only uses `sha256sum` and Zenity.
+
+11. Label: Find Duplicates
+Command: x-terminal-emulator -e sh -c 'jdupes -r %d; printf "\nPress Enter..."; read x'
+
+12. Label: Sidecar Audit
+Command: out=%d/UAEM-AUDIT.txt; { printf 'UAEM SIDECAR AUDIT\n===================\n\nMetadata without host file:\n'; find %d -type f -name '*.uaem' -print | while IFS= read -r m; do [ -e "${m%.uaem}" ] || printf '%s\n' "$m"; done; printf '\nHost files with metadata:\n'; find %d -type f -name '*.uaem' -print | while IFS= read -r m; do [ -e "${m%.uaem}" ] && printf '%s  <->  %s\n' "${m%.uaem}" "$m"; done; } > "$out"; xdg-open "$out"
+
+13. Label: Amiga Pair Copy
+Command: for f in %F; do cp -a -- "$f" %D/; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" %D/; [ -e "$f.info" ] && cp -a -- "$f.info" %D/; done; notify-send 'DOpen' 'Files and Amiga companions copied'
+
+14. Label: Make Showcase
+Command: out=%d/SHOWCASE; mkdir -p "$out"; for f in %F; do cp -a -- "$f" "$out/"; [ -e "$f.info" ] && cp -a -- "$f.info" "$out/"; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" "$out/"; done; (cd %d && zip -r SHOWCASE.zip SHOWCASE) && notify-send 'DOpen' 'SHOWCASE.zip created'
+
+15. Label: Open in Amiberry
+Command: amiberry --autoload %f
+
+16. Label: Panic Undo Info
+Command: zenity --info --title='DOpen safety reminder' --text='DOpen keeps three session undo levels for supported file operations. Custom shell macros are outside that undo system — use previews and confirmations for destructive commands.'
+
+
+TWO-LISTER SUPERPOWERS
+----------------------
+
+Label: Copy Selection Across
+Command: cp -a -- %F %D/ && notify-send 'DOpen' 'Copied to opposite lister'
+
+Label: Move Selection Across
+Command: zenity --question --title='Move selected items?' --text='Move the selected items to the opposite lister?' || exit 0; mv -- %F %D/ && notify-send 'DOpen' 'Move complete'
+
+Label: Sync Selected Across
+Command: rsync -a --info=progress2 %F %D/
+
+Label: Mirror Active → Opposite (Preview)
+Command: x-terminal-emulator -e sh -c 'rsync -avn --delete %d/ %D/; printf "\nDRY RUN — nothing changed. Press Enter..."; read x'
+
+Label: Mirror Active → Opposite (Confirmed)
+Command: zenity --question --title='Mirror listers?' --text='Make the opposite lister exactly match the active lister? Extra destination files WILL be deleted.' || exit 0; x-terminal-emulator -e sh -c 'rsync -av --delete --info=progress2 %d/ %D/; printf "\nComplete. Press Enter..."; read x'
+
+Label: Newer Files Only
+Command: rsync -avu --info=progress2 %d/ %D/
+
+Label: Compare Folder Trees
+Command: x-terminal-emulator -e sh -c 'diff -qr %d %D | less; printf "\nPress Enter..."; read x'
+
+Label: List Missing Opposite
+Command: x-terminal-emulator -e sh -c 'rsync -avn --ignore-existing %d/ %D/; printf "\nPress Enter..."; read x'
+
+Label: Swap-Safe Backup
+Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); mkdir -p %D/DOpen-Backup-$stamp; rsync -a %F %D/DOpen-Backup-$stamp/ && notify-send 'DOpen' "Backup DOpen-Backup-$stamp created"
+
+Label: Folder Snapshot
+Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); tar -C %d -czf %D/DOpen-Snapshot-$stamp.tar.gz . && notify-send 'DOpen' 'Snapshot written to opposite lister'
+
+
+AMIGA / AMIBERRY MAGIC
+----------------------
+
+Label: Open Amiberry
+Command: amiberry --autoload %f
+
+Label: Copy With Amiga Metadata
+Command: for f in %F; do cp -a -- "$f" %D/; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" %D/; [ -e "$f.info" ] && cp -a -- "$f.info" %D/; done
+
+Label: Move With Amiga Metadata
+Command: for f in %F; do mv -- "$f" %D/; [ -e "$f.uaem" ] && mv -- "$f.uaem" %D/; [ -e "$f.info" ] && mv -- "$f.info" %D/; done
+
+Label: Show Companion Files
+Command: f=%f; { printf 'Main:  %s\n' "$f"; [ -e "$f.info" ] && printf 'Icon:  %s.info\n' "$f" || printf 'Icon:  none\n'; [ -e "$f.uaem" ] && printf 'UAEM:  %s.uaem\n' "$f" || printf 'UAEM:  none\n'; } | zenity --text-info --title='Amiga companions' --width=650 --height=260
+
+Label: UAEM Orphan Report
+Command: out=%d/UAEM-ORPHANS.txt; find %d -type f -name '*.uaem' -print | while IFS= read -r m; do [ -e "${m%.uaem}" ] || printf '%s\n' "$m"; done > "$out"; xdg-open "$out"
+
+Label: INFO Orphan Report
+Command: out=%d/INFO-ORPHANS.txt; find %d -type f -name '*.info' -print | while IFS= read -r m; do [ -e "${m%.info}" ] || printf '%s\n' "$m"; done > "$out"; xdg-open "$out"
+
+Label: Amiga Asset Manifest
+Command: out=%d/AMIGA-ASSETS.csv; printf 'file,info,uaem\n' > "$out"; find %d -type f ! -name '*.info' ! -name '*.uaem' -print | while IFS= read -r f; do i=no; u=no; [ -e "$f.info" ] && i=yes; [ -e "$f.uaem" ] && u=yes; printf '"%s",%s,%s\n' "$f" "$i" "$u"; done >> "$out"; xdg-open "$out"
+
+Label: Pack Portable Amiga Set
+Command: name=$(zenity --entry --title='Portable Amiga set' --text='Archive name:' --entry-text='Amiga-Set.zip') || exit 0; cd %d && zip -r "$name" %F $(for f in %F; do [ -e "$f.info" ] && printf '%s.info ' "$f"; [ -e "$f.uaem" ] && printf '%s.uaem ' "$f"; done)
+
+Label: Find WHDLoad Slaves
+Command: out=%d/WHDLOAD-SLAVES.txt; find %d -type f -iname '*.slave' -printf '%%P\n' | sort > "$out"; xdg-open "$out"
+
+Label: WHDLoad Set Statistics
+Command: x-terminal-emulator -e sh -c 'printf "Archives: "; find %d -type f \( -iname "*.lha" -o -iname "*.lzh" \) | wc -l; printf "Slaves:   "; find %d -type f -iname "*.slave" | wc -l; printf "Icons:    "; find %d -type f -iname "*.info" | wc -l; printf "UAEM:     "; find %d -type f -iname "*.uaem" | wc -l; printf "Size:     "; du -sh %d | cut -f1; printf "\nPress Enter..."; read x'
+
+
+IMAGE LAB
+---------
+
+Label: Contact Sheet
+Command: out=%d/contact-sheet.jpg; magick montage %F -auto-orient -thumbnail '240x180>' -geometry '240x180+8+8' -tile 4x -background '#202020' -fill white "$out" && xdg-open "$out"
+
+Label: Polaroid Sheet
+Command: out=%d/polaroids.png; magick montage %F -auto-orient -thumbnail '300x220>' -bordercolor white -border 10 -background '#303030' -geometry '+20+20' -tile 4x "$out" && xdg-open "$out"
+
+Label: Instant Web Gallery
+Command: out=%d/DOPEN-GALLERY.html; python3 -c 'import html,sys,os; o=sys.argv[1]; fs=sys.argv[2:]; h="<meta charset=utf-8><style>body{background:#151515;color:#eee;font-family:sans-serif}main{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:18px}figure{margin:0;background:#252525;padding:12px;border-radius:8px}img{width:100%;height:200px;object-fit:contain}figcaption{padding-top:8px;overflow-wrap:anywhere}</style><h1>DOpen Gallery</h1><main>"; h += "".join(f"<figure><a href=\"{html.escape(os.path.basename(f),quote=True)}\"><img src=\"{html.escape(os.path.basename(f),quote=True)}\"></a><figcaption>{html.escape(os.path.basename(f))}</figcaption></figure>" for f in fs); open(o,"w").write(h+"</main>")' "$out" %F; xdg-open "$out"
+
+Label: Convert to PNG
+Command: for f in %F; do magick "$f" "${f%.*}.png"; done
+
+Label: Convert to JPEG
+Command: for f in %F; do magick "$f" -background white -alpha remove -quality 92 "${f%.*}.jpg"; done
+
+Label: Convert to WebP
+Command: for f in %F; do magick "$f" -quality 82 "${f%.*}.webp"; done
+
+Label: Resize to 1080p
+Command: mkdir -p %d/1080p; for f in %F; do magick "$f" -auto-orient -resize '1920x1080>' %d/1080p/"$(basename "$f")"; done
+
+Label: Square Album Art
+Command: mkdir -p %d/square-art; for f in %F; do magick "$f" -auto-orient -thumbnail '1000x1000^' -gravity center -extent 1000x1000 %d/square-art/"$(basename "${f%.*}").jpg"; done
+
+Label: Transparent Background
+Command: colour=$(zenity --entry --title='Remove colour' --text='Colour to make transparent:' --entry-text='white') || exit 0; for f in %F; do magick "$f" -fuzz 12%% -transparent "$colour" "${f%.*}-transparent.png"; done
+
+Label: Make Animated GIF
+Command: delay=$(zenity --scale --title='GIF frame delay' --text='Delay in 1/100 second:' --min-value=2 --max-value=100 --value=12) || exit 0; magick -delay "$delay" -loop 0 %F -resize '1280x720>' %d/dopen-animation.gif; xdg-open %d/dopen-animation.gif
+
+Label: Before / After
+Command: magick %f -auto-orient -resize '1000x1000>' -write mpr:a +delete mpr:a \( mpr:a -colorspace Gray \) +append %d/before-after.jpg && xdg-open %d/before-after.jpg
+
+Label: Optimise Images
+Command: for f in %F; do case "$f" in *.png|*.PNG) optipng -o7 "$f";; *.jpg|*.jpeg|*.JPG|*.JPEG) jpegoptim --strip-all --max=92 "$f";; esac; done
+
+Label: Strip Metadata Copies
+Command: mkdir -p %d/clean; for f in %F; do cp -a -- "$f" %d/clean/; done; exiftool -overwrite_original -all= %d/clean/*
+
+Label: OCR Images to Text
+Command: out=%d/OCR-TEXT.txt; : > "$out"; for f in %F; do printf '\n===== %s =====\n' "$f" >> "$out"; tesseract "$f" stdout >> "$out" 2>/dev/null; done; xdg-open "$out"
+
+Label: Image Technical Report
+Command: out=%d/IMAGE-REPORT.txt; identify -verbose %F > "$out"; xdg-open "$out"
+
+
+AUDIO / VIDEO STUDIO
+--------------------
+
+Label: Media Report
+Command: out=%d/MEDIA-REPORT.txt; { printf 'DOPEN MEDIA REPORT\n==================\n'; for f in %F; do printf '\n--- %s ---\n' "$f"; mediainfo "$f"; done; } > "$out"; xdg-open "$out"
+
+Label: Convert Audio to FLAC
+Command: mkdir -p %d/FLAC; for f in %F; do ffmpeg -hide_banner -i "$f" -vn %d/FLAC/"$(basename "${f%.*}").flac"; done
+
+Label: Convert Audio to MP3
+Command: mkdir -p %d/MP3; for f in %F; do ffmpeg -hide_banner -i "$f" -vn -q:a 2 %d/MP3/"$(basename "${f%.*}").mp3"; done
+
+Label: Extract Audio
+Command: mkdir -p %d/Extracted-Audio; for f in %F; do ffmpeg -hide_banner -i "$f" -vn -c:a flac %d/Extracted-Audio/"$(basename "${f%.*}").flac"; done
+
+Label: Normalise Audio Copies
+Command: mkdir -p %d/Normalised; for f in %F; do ffmpeg -hide_banner -i "$f" -af loudnorm %d/Normalised/"$(basename "${f%.*}").wav"; done
+
+Label: Make Preview Clips
+Command: mkdir -p %d/Previews; for f in %F; do ffmpeg -hide_banner -ss 00:00:10 -i "$f" -t 30 -c copy %d/Previews/"$(basename "$f")"; done
+
+Label: Video to H.264
+Command: mkdir -p %d/H264; for f in %F; do ffmpeg -hide_banner -i "$f" -c:v libx264 -crf 20 -preset medium -c:a aac -b:a 192k %d/H264/"$(basename "${f%.*}").mp4"; done
+
+Label: Video Thumbnail
+Command: mkdir -p %d/Video-Thumbnails; for f in %F; do ffmpeg -hide_banner -ss 00:00:10 -i "$f" -frames:v 1 -vf 'scale=640:-1' %d/Video-Thumbnails/"$(basename "${f%.*}").jpg"; done
+
+Label: Build Video Contact Sheet
+Command: f=%f; out=%d/"$(basename "${f%.*}")-contact.jpg"; tmp=$(mktemp -d); i=1; for t in 5 15 30 60 120 180; do ffmpeg -loglevel error -ss "$t" -i "$f" -frames:v 1 "$tmp/$i.jpg"; i=$((i+1)); done; magick montage "$tmp"/*.jpg -thumbnail '400x225>' -geometry '+6+6' -tile 3x2 "$out"; rm -rf "$tmp"; xdg-open "$out"
+
+Label: Play Selected
+Command: vlc -- %F
+
+Label: Add to VLC Queue
+Command: vlc --started-from-file --playlist-enqueue %F
+
+Label: Open in Audacity
+Command: audacity %F
+
+
+ARCHIVE & RELEASE ENGINEERING
+-----------------------------
+
+Label: Create Named ZIP
+Command: name=$(zenity --entry --title='Create ZIP' --text='Archive name:' --entry-text='DOpen-Archive.zip') || exit 0; cd %d && zip -r "$name" %F
+
+Label: Create Timestamped ZIP
+Command: cd %d && zip -r "DOpen-$(date +%%Y%%m%%d-%%H%%M%%S).zip" %F
+
+Label: Create LHA
+Command: name=$(zenity --entry --title='Create LHA' --text='Archive name:' --entry-text='DOpen-Archive.lha') || exit 0; cd %d && lha a "$name" %F
+
+Label: Test Archive Integrity
+Command: x-terminal-emulator -e sh -c 'for f in %F; do printf "\n===== %s =====\n" "$f"; 7z t "$f"; done; printf "\nPress Enter..."; read x'
+
+Label: Inspect Archive
+Command: x-terminal-emulator -e sh -c '7z l %f | less; printf "\nPress Enter..."; read x'
+
+Label: Extract Each to Own Drawer
+Command: for f in %F; do base=$(basename "${f%.*}"); mkdir -p %d/"$base"; 7z x -y "$f" -o%d/"$base"; done
+
+Label: Release Manifest
+Command: out=%d/RELEASE-MANIFEST.txt; { printf 'DOPEN RELEASE MANIFEST\nGenerated: %s\n\n' "$(date -Is)"; for f in %F; do [ -f "$f" ] && { sha256sum "$f"; file "$f"; printf '\n'; }; done; } > "$out"; xdg-open "$out"
+
+Label: Build Source Tree Report
+Command: out=%d/SOURCE-TREE.txt; { printf 'SOURCE TREE\n===========\n\n'; tree -a -I '.git|build'; printf '\n\nLINE COUNTS\n===========\n'; find . -type f \( -name '*.c' -o -name '*.h' -o -name '*.py' \) -print0 | xargs -0 wc -l; } > "$out"; xdg-open "$out"
+
+Label: Make Distribution Folder
+Command: name=$(zenity --entry --title='Distribution folder' --text='Folder name:' --entry-text='DOpen-Release') || exit 0; mkdir -p %D/"$name"; for f in %F; do cp -a -- "$f" %D/"$name"/; done; (cd %D && sha256sum "$name"/* > "$name/SHA256SUMS.txt")
+
+
+FORENSICS, SEARCH & REPORTS
+---------------------------
+
+Label: Folder Dashboard
+Command: out=%d/DOPEN-DASHBOARD.txt; { printf 'DOPEN FOLDER DASHBOARD\n======================\nPath: %s\nGenerated: %s\n\n' %d "$(date -Is)"; printf 'Total size: '; du -sh %d | cut -f1; printf 'Files: '; find %d -type f | wc -l; printf 'Drawers: '; find %d -type d | wc -l; printf '\nLargest files:\n'; find %d -type f -printf '%%s\t%%p\n' | sort -nr | head -20 | numfmt --field=1 --to=iec; printf '\nFile types:\n'; find %d -type f -printf '%%f\n' | sed 's/.*\.//' | tr '[:upper:]' '[:lower:]' | sort | uniq -c | sort -nr | head -30; } > "$out"; xdg-open "$out"
+
+Label: Largest 50 Files
+Command: out=%d/LARGEST-50.txt; find %d -type f -printf '%%s\t%%p\n' | sort -nr | head -50 | numfmt --field=1 --to=iec > "$out"; xdg-open "$out"
+
+Label: Empty Drawers Report
+Command: out=%d/EMPTY-DRAWERS.txt; find %d -type d -empty -print > "$out"; xdg-open "$out"
+
+Label: Broken Links Report
+Command: out=%d/BROKEN-LINKS.txt; find -L %d -type l -print > "$out"; xdg-open "$out"
+
+Label: Recent Changes
+Command: out=%d/RECENT-CHANGES.txt; find %d -type f -printf '%%T@ %%TY-%%Tm-%%Td %%TH:%%TM  %%p\n' | sort -nr | head -100 | cut -d' ' -f2- > "$out"; xdg-open "$out"
+
+Label: Search Inside Files
+Command: term=$(zenity --entry --title='Search inside files' --text='Text or regular expression:') || exit 0; out=%d/SEARCH-RESULTS.txt; grep -RIn --binary-files=without-match -- "$term" %d > "$out"; xdg-open "$out"
+
+Label: Duplicate Report Only
+Command: out=%d/DUPLICATES.txt; jdupes -r %d > "$out"; xdg-open "$out"
+
+Label: Exact Selected Size
+Command: x-terminal-emulator -e sh -c 'du -ch %F | tail -1; printf "\nPress Enter..."; read x'
+
+Label: Copy Full File List
+Command: find %d -type f -printf '%%P\n' | sort | wl-copy && notify-send 'DOpen' 'Full file list copied'
+
+
+SAFE BATCH RENAMING
+-------------------
+These macros create a preview first or ask for confirmation. Test them on copies.
+
+Label: Spaces → Underscores
+Command: out=%d/RENAME-PREVIEW.txt; : > "$out"; for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); new=$(printf '%s' "$n" | tr ' ' '_'); printf '%s  ->  %s/%s\n' "$f" "$d" "$new" >> "$out"; done; zenity --text-info --title='Rename preview only' --filename="$out" --width=900 --height=500
+
+Label: Apply Spaces → Underscores
+Command: zenity --question --title='Rename selected files?' --text='Replace spaces with underscores in selected names?' || exit 0; for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); new=$(printf '%s' "$n" | tr ' ' '_'); [ "$n" = "$new" ] || mv -- "$f" "$d/$new"; done
+
+Label: Lowercase Preview
+Command: out=%d/LOWERCASE-PREVIEW.txt; : > "$out"; for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); new=$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]'); printf '%s  ->  %s/%s\n' "$f" "$d" "$new" >> "$out"; done; xdg-open "$out"
+
+Label: Add Prefix
+Command: prefix=$(zenity --entry --title='Add prefix' --text='Prefix:') || exit 0; for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); mv -- "$f" "$d/$prefix$n"; done
+
+Label: Add Timestamp Prefix
+Command: for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); stamp=$(date -r "$f" +%%Y%%m%%d-%%H%%M%%S); mv -- "$f" "$d/$stamp-$n"; done
+
+Label: Number Selected Files
+Command: i=1; for f in %F; do d=$(dirname "$f"); n=$(basename "$f"); printf -v num '%%03d' "$i" 2>/dev/null || num=$(printf '%%03d' "$i"); mv -- "$f" "$d/$num-$n"; i=$((i+1)); done
+
+
+DOCUMENTS & PDF
+---------------
+
+Label: PDF to Images
+Command: mkdir -p %d/PDF-Pages; for f in %F; do base=$(basename "${f%.*}"); pdftoppm -png -r 150 "$f" %d/PDF-Pages/"$base"; done
+
+Label: Images to PDF
+Command: magick %F -auto-orient %d/DOpen-Images.pdf && xdg-open %d/DOpen-Images.pdf
+
+Label: Merge PDFs
+Command: pdfunite %F %d/DOpen-Merged.pdf && xdg-open %d/DOpen-Merged.pdf
+
+Label: PDF Text Extract
+Command: out=%d/PDF-TEXT.txt; : > "$out"; for f in %F; do printf '\n===== %s =====\n' "$f" >> "$out"; pdftotext "$f" - >> "$out"; done; xdg-open "$out"
+
+Label: Markdown to HTML
+Command: for f in %F; do pandoc "$f" -s -o "${f%.*}.html"; done
+
+
+CLIPBOARD & DESKTOP CONVENIENCE
+-------------------------------
+
+Label: Copy First Path
+Command: printf %s %f | wl-copy
+
+Label: Copy All Paths
+Command: printf '%s\n' %F | wl-copy
+
+Label: Copy Filenames
+Command: for f in %F; do basename "$f"; done | wl-copy
+
+Label: Copy Drawer Path
+Command: printf %s %d | wl-copy
+
+Label: Reveal Active Drawer
+Command: xdg-open %d
+
+Label: Set Wallpaper
+Command: swaybg -i %f -m fill >/dev/null 2>&1 &
+
+Label: Desktop Notification Test
+Command: notify-send 'Directory Open' 'Your custom button bank is alive.'
+
+
+SAFETY RULES WORTH READING
+--------------------------
+1. DOpen's built-in three-level Undo cannot reverse arbitrary shell macros.
+2. Prefer Preview buttons before mirror, delete, rename or overwrite operations.
+3. `%F` expands into separately shell-quoted paths and is safe in `for f in %F`.
+4. `%d` and `%D` are already shell-quoted. Do not wrap them in extra single quotes.
+5. A macro using `%F` needs at least one selected item.
+6. Test powerful recipes on expendable copies before trusting them with a library.
+7. Commands can create files outside DOpen's own operation engine; filesystem
+   monitoring should refresh the lister, but Refresh remains useful while testing.
+8. Never paste commands from strangers into a custom button without reading them.
+
+The best DOpen button bank is personal: keep the operations you perform every day,
+then drag them into the muscle-memory layout that feels right. That is the point —
+not a fixed toolbar, but a tiny programmable workstation living between two listers.

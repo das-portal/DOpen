@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+config_home=${XDG_CONFIG_HOME:-"${HOME}/.config"}
+config_dir="$config_home/dopen"
+buttons="$config_dir/buttons.ini"
+
+if [ ! -e "$buttons" ]; then
+    umask 077
+    mkdir -p "$config_dir"
+    cp /usr/share/dopen/default-buttons.ini "$buttons"
+fi
+
+exec /usr/lib/dopen/dopen-bin "$@"

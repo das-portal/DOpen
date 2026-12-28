@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""DOpen helper for classic Amiga Workbench .info files.
+
+The DiskObject reader/writer is derived from the format handling in
+InfoTool by Till Harbaum (https://github.com/harbaum/infotool), GPL-3.0.
+DOpen's version is dependency-free, preserves unparsed trailing icon data,
+adds atomic backups, and emits PNG previews using Python's standard library.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import sys
+import tempfile
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+MAGIC = 0xE310
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+# PowerIcons / OS4 PNG icon metadata tags stored in the custom icOn chunk.
+ICON_ATTR_CURRENT_X = 0x80001001
+ICON_ATTR_CURRENT_Y = 0x80001002
+ICON_ATTR_DRAWER_X = 0x80001003
+ICON_ATTR_DRAWER_Y = 0x80001004
+ICON_ATTR_DRAWER_WIDTH = 0x80001005
+ICON_ATTR_DRAWER_HEIGHT = 0x80001006
+ICON_ATTR_DRAWER_FLAGS = 0x80001007
+ICON_ATTR_TOOL_WINDOW = 0x80001008
+ICON_ATTR_STACK_SIZE = 0x80001009
+ICON_ATTR_DEFAULT_TOOL = 0x8000100A
+ICON_ATTR_TOOLTYPE = 0x8000100B
+ICON_ATTR_VIEW_MODES = 0x8000100C
+ICON_ATTR_DD_CURRENT_X = 0x8000100D
+ICON_ATTR_DD_CURRENT_Y = 0x8000100E
+ICON_ATTR_TYPE = 0x8000100F
+ICON_ATTR_FRAMELESS = 0x80001010
+
+ICON_STRING_ATTRS = {
+    ICON_ATTR_TOOL_WINDOW,
+    ICON_ATTR_DEFAULT_TOOL,
+    ICON_ATTR_TOOLTYPE,
+}
+ICON_NUMERIC_ATTRS = {
+    ICON_ATTR_CURRENT_X,
+    ICON_ATTR_CURRENT_Y,
+    ICON_ATTR_DRAWER_X,
+    ICON_ATTR_DRAWER_Y,
+    ICON_ATTR_DRAWER_WIDTH,
+    ICON_ATTR_DRAWER_HEIGHT,
+    ICON_ATTR_DRAWER_FLAGS,
+    ICON_ATTR_STACK_SIZE,
+    ICON_ATTR_VIEW_MODES,
+    ICON_ATTR_DD_CURRENT_X,
+    ICON_ATTR_DD_CURRENT_Y,
+    ICON_ATTR_TYPE,
+    ICON_ATTR_FRAMELESS,
+}
+HEADER_LEN = 78
+DRAWER_LEN = 56
+DRAWER2_LEN = 6
+
+OFF_SELECT_RENDER = 26
+OFF_REVISION = 44
+OFF_TYPE = 48
+OFF_DEFAULT_TOOL = 50
+OFF_TOOLTYPES = 54
+OFF_DRAWER = 66
+OFF_TOOLWINDOW = 70
+OFF_STACK = 74
+
+WB1_PALETTE = [
+    (0, 85, 170), (255, 255, 255), (0, 0, 34), (255, 136, 0),
+    (102, 102, 102), (238, 238, 238), (221, 119, 68), (255, 238, 17),
+]
+WB2_PALETTE = [
+    (170, 170, 170), (0, 0, 0), (255, 255, 255), (102, 136, 187),
+    (238, 68, 68), (85, 221, 84), (0, 68, 221), (238, 153, 0),
+]
+
+
+def be16(data: bytes, offset: int) -> int:
+    return struct.unpack_from(">H", data, offset)[0]
+
+
+def be32(data: bytes, offset: int) -> int:
+    return struct.unpack_from(">I", data, offset)[0]
+
+
+def put32(data: bytearray, offset: int, value: int) -> None:
+    struct.pack_into(">I", data, offset, value & 0xFFFFFFFF)
+
+
+def read_counted(data: bytes, pos: int) -> Tuple[bytes, int]:
+    if pos + 4 > len(data):
+        raise ValueError("Truncated counted string")
+    length = be32(data, pos)
+    pos += 4
+    if length > 16 * 1024 * 1024 or pos + length > len(data):
+        raise ValueError("Invalid counted string length")
+    return data[pos:pos + length], pos + length
+
+
+def encode_counted(value: bytes) -> bytes:
+    return struct.pack(">I", len(value)) + value
+
+
+def icon_segment_size(data: bytes, pos: int) -> int:
+    if pos + 20 > len(data):
+        raise ValueError("Truncated icon image header")
+    width = be16(data, pos + 4)
+    height = be16(data, pos + 6)
+    depth = be16(data, pos + 8)
+    if width < 1 or height < 1 or depth < 1 or depth > 8:
+        raise ValueError("Unsupported classic icon dimensions")
+    row_bytes = ((width + 15) // 16) * 2
+    size = 20 + row_bytes * height * depth
+    if pos + size > len(data):
+        raise ValueError("Truncated classic icon image")
+    return size
+
+
+@dataclass
+class IconFile:
+    header: bytearray
+    drawer: bytes
+    images: bytes
+    default_tool: Optional[str]
+    tooltypes: List[str]
+    toolwindow: bytes
+    drawer2: bytes
+    tail: bytes
+    first_image_offset: int
+    first_image_size: int
+    original: bytes
+
+    @property
+    def stack_size(self) -> int:
+        return be32(self.header, OFF_STACK)
+
+    @stack_size.setter
+    def stack_size(self, value: int) -> None:
+        put32(self.header, OFF_STACK, max(0, min(value, 0xFFFFFFFF)))
+
+
+
+@dataclass
+class PowerIconFile:
+    original: bytes
+    records: List[Tuple[int, bytes]]
+    unknown_tail: bytes
+    default_tool: Optional[str]
+    tooltypes: List[str]
+    stack_size: int
+
+
+def png_chunks(data: bytes) -> Tuple[List[Tuple[int, bytes, bytes, int]], int]:
+    """Return first-PNG chunks and the byte offset immediately after IEND.
+
+    Each tuple is (chunk_start, chunk_type, chunk_payload, chunk_end).
+    PowerIcons may append a second complete PNG after the first IEND.
+    """
+    if not data.startswith(PNG_SIGNATURE):
+        raise ValueError("Not a PNG-based Amiga icon")
+
+    chunks: List[Tuple[int, bytes, bytes, int]] = []
+    pos = len(PNG_SIGNATURE)
+    while pos + 12 <= len(data):
+        length = be32(data, pos)
+        chunk_type = data[pos + 4:pos + 8]
+        payload_start = pos + 8
+        payload_end = payload_start + length
+        chunk_end = payload_end + 4
+        if chunk_end > len(data):
+            raise ValueError("Truncated PNG icon chunk")
+        chunks.append((pos, chunk_type, data[payload_start:payload_end], chunk_end))
+        pos = chunk_end
+        if chunk_type == b"IEND":
+            return chunks, chunk_end
+    raise ValueError("PNG icon has no complete IEND chunk")
+
+
+def make_png_chunk(kind: bytes, payload: bytes) -> bytes:
+    raw = kind + payload
+    return struct.pack(">I", len(payload)) + raw + struct.pack(">I", zlib.crc32(raw) & 0xFFFFFFFF)
+
+
+def parse_powericon(path: Path) -> PowerIconFile:
+    data = path.read_bytes()
+    chunks, _ = png_chunks(data)
+    icon_payload = b""
+    for _, chunk_type, payload, _ in chunks:
+        if chunk_type == b"icOn":
+            icon_payload = payload
+            break
+
+    records: List[Tuple[int, bytes]] = []
+    unknown_tail = b""
+    default_tool: Optional[str] = None
+    tooltypes: List[str] = []
+    stack_size = 0
+    pos = 0
+
+    while pos + 4 <= len(icon_payload):
+        record_start = pos
+        tag = be32(icon_payload, pos)
+        pos += 4
+
+        if tag in ICON_STRING_ATTRS:
+            end = icon_payload.find(b"\0", pos)
+            if end < 0:
+                unknown_tail = icon_payload[record_start:]
+                break
+            raw_value = icon_payload[pos:end + 1]
+            pos = end + 1
+            records.append((tag, raw_value))
+            text = raw_value[:-1].decode("latin-1", errors="replace")
+            if tag == ICON_ATTR_DEFAULT_TOOL:
+                default_tool = text
+            elif tag == ICON_ATTR_TOOLTYPE:
+                tooltypes.append(text)
+            continue
+
+        if tag in ICON_NUMERIC_ATTRS:
+            if pos + 4 > len(icon_payload):
+                unknown_tail = icon_payload[record_start:]
+                break
+            raw_value = icon_payload[pos:pos + 4]
+            pos += 4
+            records.append((tag, raw_value))
+            if tag == ICON_ATTR_STACK_SIZE:
+                stack_size = be32(raw_value, 0)
+            continue
+
+        # The size/type of future private attributes is unknowable here.
+        # Preserve the unparsed suffix byte-for-byte instead of risking it.
+        unknown_tail = icon_payload[record_start:]
+        break
+    else:
+        if pos < len(icon_payload):
+            unknown_tail = icon_payload[pos:]
+
+    return PowerIconFile(
+        original=data,
+        records=records,
+        unknown_tail=unknown_tail,
+        default_tool=default_tool,
+        tooltypes=tooltypes,
+        stack_size=stack_size,
+    )
+
+
+def serialize_powericon(icon: PowerIconFile) -> bytes:
+    """Rewrite editable icOn metadata while preserving images and unknown data."""
+    editable = {
+        ICON_ATTR_STACK_SIZE,
+        ICON_ATTR_DEFAULT_TOOL,
+        ICON_ATTR_TOOLTYPE,
+    }
+    payload = bytearray()
+
+    for tag, raw_value in icon.records:
+        if tag in editable:
+            continue
+        payload += struct.pack(">I", tag)
+        payload += raw_value
+
+    payload += struct.pack(">II", ICON_ATTR_STACK_SIZE, icon.stack_size & 0xFFFFFFFF)
+    if icon.default_tool:
+        payload += struct.pack(">I", ICON_ATTR_DEFAULT_TOOL)
+        payload += icon.default_tool.encode("latin-1", errors="replace") + b"\0"
+    for line in icon.tooltypes:
+        payload += struct.pack(">I", ICON_ATTR_TOOLTYPE)
+        payload += line.encode("latin-1", errors="replace") + b"\0"
+    payload += icon.unknown_tail
+
+    chunks, first_end = png_chunks(icon.original)
+    rebuilt = bytearray(PNG_SIGNATURE)
+    inserted = False
+    for start, chunk_type, _, chunk_end in chunks:
+        if chunk_type == b"icOn":
+            continue
+        if chunk_type == b"IEND" and not inserted:
+            rebuilt += make_png_chunk(b"icOn", bytes(payload))
+            inserted = True
+        rebuilt += icon.original[start:chunk_end]
+
+    if not inserted:
+        raise ValueError("PNG icon has no IEND chunk")
+    rebuilt += icon.original[first_end:]
+    return bytes(rebuilt)
+
+
+def parse_metadata_icon(path: Path):
+    data = path.read_bytes()
+    if data.startswith(PNG_SIGNATURE):
+        return parse_powericon(path)
+    return parse_icon(path)
+
+
+def serialize_metadata_icon(icon) -> bytes:
+    if isinstance(icon, PowerIconFile):
+        return serialize_powericon(icon)
+    return serialize_icon(icon)
+
+def decode_latin1(raw: bytes) -> str:
+    return raw.rstrip(b"\0").decode("latin-1", errors="replace")
+
+
+def encode_latin1(text: str) -> bytes:
+    return text.encode("latin-1", errors="replace") + b"\0"
+
+
+def parse_icon(path: Path) -> IconFile:
+    data = path.read_bytes()
+    if len(data) < HEADER_LEN or be16(data, 0) != MAGIC:
+        raise ValueError("Not a classic Amiga Workbench .info file")
+
+    header = bytearray(data[:HEADER_LEN])
+    pos = HEADER_LEN
+    drawer = b""
+    if be32(header, OFF_DRAWER):
+        if pos + DRAWER_LEN > len(data):
+            raise ValueError("Truncated DrawerData")
+        drawer = data[pos:pos + DRAWER_LEN]
+        pos += DRAWER_LEN
+
+    image_start = pos
+    image_count = 2 if be32(header, OFF_SELECT_RENDER) else 1
+    first_size = 0
+    for index in range(image_count):
+        size = icon_segment_size(data, pos)
+        if index == 0:
+            first_size = size
+        pos += size
+    images = data[image_start:pos]
+
+    default_tool: Optional[str] = None
+    if be32(header, OFF_DEFAULT_TOOL):
+        raw, pos = read_counted(data, pos)
+        default_tool = decode_latin1(raw)
+
+    tooltypes: List[str] = []
+    if be32(header, OFF_TOOLTYPES):
+        if pos + 4 > len(data):
+            raise ValueError("Truncated ToolTypes table")
+        raw_count = be32(data, pos)
+        pos += 4
+        if raw_count % 4:
+            raise ValueError("Invalid ToolTypes table")
+        count = raw_count // 4 - 1
+        if count < 0 or count > 10000:
+            raise ValueError("Unreasonable ToolTypes count")
+        for _ in range(count):
+            raw, pos = read_counted(data, pos)
+            tooltypes.append(decode_latin1(raw))
+
+    toolwindow = b""
+    if be32(header, OFF_TOOLWINDOW):
+        start = pos
+        _, pos = read_counted(data, pos)
+        toolwindow = data[start:pos]
+
+    drawer2 = b""
+    revision = be32(header, OFF_REVISION) & 0xFF
+    if drawer and revision:
+        if pos + DRAWER2_LEN <= len(data):
+            drawer2 = data[pos:pos + DRAWER2_LEN]
+            pos += DRAWER2_LEN
+
+    return IconFile(
+        header=header,
+        drawer=drawer,
+        images=images,
+        default_tool=default_tool,
+        tooltypes=tooltypes,
+        toolwindow=toolwindow,
+        drawer2=drawer2,
+        tail=data[pos:],
+        first_image_offset=image_start,
+        first_image_size=first_size,
+        original=data,
+    )
+
+
+def serialize_icon(icon: IconFile) -> bytes:
+    header = bytearray(icon.header)
+    put32(header, OFF_DEFAULT_TOOL, 1 if icon.default_tool else 0)
+    put32(header, OFF_TOOLTYPES, 1 if icon.tooltypes else 0)
+
+    out = bytearray(header)
+    out += icon.drawer
+    out += icon.images
+    if icon.default_tool:
+        out += encode_counted(encode_latin1(icon.default_tool))
+    if icon.tooltypes:
+        out += struct.pack(">I", (len(icon.tooltypes) + 1) * 4)
+        for line in icon.tooltypes:
+            out += encode_counted(encode_latin1(line))
+    out += icon.toolwindow
+    out += icon.drawer2
+    out += icon.tail
+    return bytes(out)
+
+
+def editor_text(icon) -> str:
+    lines = [
+        "# DOpen Amiga icon metadata",
+        "# Edit DefaultTool, StackSize and the ToolTypes below.",
+        "# A backup is created beside the .info file when you save.",
+        f"DefaultTool={icon.default_tool or ''}",
+        f"StackSize={icon.stack_size}",
+        "",
+        "[ToolTypes]",
+    ]
+    lines.extend(icon.tooltypes)
+    return "\n".join(lines) + "\n"
+
+
+def apply_editor(icon, text: str) -> None:
+    tooltypes: List[str] = []
+    in_tooltypes = False
+    saw_default = False
+    saw_stack = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if line.strip() == "[ToolTypes]":
+            in_tooltypes = True
+            continue
+        if not in_tooltypes:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if line.startswith("DefaultTool="):
+                icon.default_tool = line.split("=", 1)[1]
+                saw_default = True
+            elif line.startswith("StackSize="):
+                value = line.split("=", 1)[1].strip()
+                icon.stack_size = int(value or "0", 0)
+                saw_stack = True
+            continue
+        if line != "":
+            tooltypes.append(line)
+
+    if not saw_default:
+        raise ValueError("The editor text is missing DefaultTool=")
+    if not saw_stack:
+        raise ValueError("The editor text is missing StackSize=")
+    icon.tooltypes = tooltypes
+
+
+def png_chunk(kind: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+
+
+def write_png_rgb(path: Path, width: int, height: int, rows: List[bytes]) -> None:
+    raw = b"".join(b"\0" + row for row in rows)
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png += png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    png += png_chunk(b"IDAT", zlib.compress(raw, 9))
+    png += png_chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def render_classic(source: Path, output: Path) -> None:
+    data = source.read_bytes()
+    if data.startswith(PNG_SIGNATURE):
+        # PowerIcons are one or two complete PNGs. GTK needs only the first.
+        _, first_end = png_chunks(data)
+        output.write_bytes(data[:first_end])
+        return
+
+    icon = parse_icon(source)
+    image = icon.images[:icon.first_image_size]
+    width = be16(image, 4)
+    height = be16(image, 6)
+    depth = be16(image, 8)
+    row_bytes = ((width + 15) // 16) * 2
+    plane_size = row_bytes * height
+    pixels = [[0 for _ in range(width)] for _ in range(height)]
+    bitmap = image[20:]
+
+    for plane in range(depth):
+        plane_data = bitmap[plane * plane_size:(plane + 1) * plane_size]
+        for y in range(height):
+            row = plane_data[y * row_bytes:(y + 1) * row_bytes]
+            for x in range(width):
+                if row[x // 8] & (0x80 >> (x % 8)):
+                    pixels[y][x] |= 1 << plane
+
+    revision = be32(icon.header, OFF_REVISION) & 0xFF
+    palette = WB2_PALETTE if revision else WB1_PALETTE
+    rows: List[bytes] = []
+    for y in range(height):
+        row = bytearray()
+        for value in pixels[y]:
+            row.extend(palette[value % len(palette)])
+        rows.append(bytes(row))
+    write_png_rgb(output, width, height, rows)
+
+
+def write_bytes_synced(path: Path, data: bytes) -> None:
+    """Replace a file's bytes without copying unsupported Unix metadata."""
+    with path.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def atomic_save(path: Path, data: bytes) -> None:
+    original = path.read_bytes()
+    backup = path.with_name(path.name + ".dopen-backup")
+    write_bytes_synced(backup, original)
+    if backup.read_bytes() != original:
+        raise OSError(f"Could not verify ToolTypes backup: {backup}")
+
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.replace(temp_name, path)
+        except OSError as replace_error:
+            # PFS3 can rename files, but cannot replace an existing object with
+            # rename(2).  Its overwrite path is transactional in libPFS3, so
+            # write the existing .info in place after the verified backup.
+            try:
+                write_bytes_synced(path, data)
+                if path.read_bytes() != data:
+                    raise OSError(f"Could not verify saved ToolTypes: {path}")
+            except Exception:
+                try:
+                    write_bytes_synced(path, original)
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass
+
+            # The fallback succeeded, so a failed replace is expected on this
+            # filesystem and must not be reported as a failed save.
+            del replace_error
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def usage() -> int:
+    print("Usage:", file=sys.stderr)
+    print("  dopen-icon-helper dump FILE.info", file=sys.stderr)
+    print("  dopen-icon-helper apply FILE.info EDITOR.txt", file=sys.stderr)
+    print("  dopen-icon-helper render FILE.info OUTPUT.png", file=sys.stderr)
+    print("  dopen-icon-helper render-list MANIFEST", file=sys.stderr)
+    return 2
+
+
+def main(argv: List[str]) -> int:
+    if len(argv) < 3:
+        return usage()
+    command = argv[1]
+    source = Path(argv[2])
+    try:
+        if command == "dump" and len(argv) == 3:
+            sys.stdout.write(editor_text(parse_metadata_icon(source)))
+            return 0
+        if command == "apply" and len(argv) == 4:
+            icon = parse_metadata_icon(source)
+            text = Path(argv[3]).read_text(encoding="utf-8")
+            apply_editor(icon, text)
+            atomic_save(source, serialize_metadata_icon(icon))
+            return 0
+        if command == "render" and len(argv) == 4:
+            output = Path(argv[3])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            render_classic(source, output)
+            return 0
+        if command == "render-list" and len(argv) == 3:
+            manifest = source
+            failures = 0
+            for line_number, line in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    input_name, output_name = line.split("\t", 1)
+                    input_path = Path(input_name)
+                    output_path = Path(output_name)
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    render_classic(input_path, output_path)
+                except Exception as item_exc:
+                    failures += 1
+                    print(f"dopen-icon-helper: manifest line {line_number}: {item_exc}", file=sys.stderr)
+            return 1 if failures else 0
+        return usage()
+    except Exception as exc:
+        print(f"dopen-icon-helper: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,121 @@
+Directory Open 1.0.1 source audit update
+==========================================
+
+Writable test-copy follow-up:
+- Fixed helper liveness polling to read /proc/<pid>/stat. The previous code
+  tried to read the PID directory and then blocked GTK waiting for a live FUSE
+  process, causing the reported backup-stage hang.
+- Added an explicit per-mount no-backup choice for disposable HDF test copies;
+  verified backup remains the normal writable default.
+- Strict C11 helper/backend syntax check: PASS.
+- Writable no-backup open of the supplied 272 MB RDB HDF partition: PASS on a
+  disposable copy, with no backup artifact created.
+
+Scope of this pass:
+- Reviewed all application, FUSE helper and vendored libPFS3 source files, plus
+  every build, packaging and regression shell script.
+- Fixed archive-view cleanup to use lstat-style behaviour, so symlinks in an
+  extracted archive are unlinked rather than recursively followed.
+- Made the lister distinguish a read-only filesystem location from an archive
+  view.  Read-only PFS3 mounts now get correct command-bank protection without
+  making Sync Preview or Archive Actions treat them as archives.
+- Made PFS3 eject fail closed: a failed fusermount leaves the drive entry,
+  assign and helper intact instead of force-killing a mount that may still be
+  flushing writes.
+- Added escaped mountinfo matching and zombie-helper detection for faster,
+  correct FUSE readiness and eject handling.
+- Removed const-qualifier violations from the FUSE argument vector and updated
+  all user-visible 1.0.0 PFS3 version strings to 1.0.1.
+
+Checks run after these changes:
+- Strict C11 compilation of dopen-pfs3fs, libPFS3 and an ABI-shaped FUSE3 shim:
+  PASS (-Wall -Wextra -Wpedantic -Werror plus conversion, format and qualifier
+  warnings).
+- GCC analyzer on the qualified libPFS3 reader and writer: PASS.
+- dopen-pfs3fs --probe on a raw PFS3 test image: PASS.
+- dopen-pfs3fs --probe on an RDB PFS3 test HDF: PASS.
+- Non-PFS/non-regular input rejection: PASS.
+- In-process FUSE-adapter create/write/flush/read/rename/unlink/rmdir sequence:
+  PASS on a disposable PFS3 image.
+- Complete read-only PFS3 traversal after that adapter sequence: PASS.
+- Shell syntax checks for build, dependency, packaging and low-stack regression
+  scripts: PASS.
+
+Environment boundary:
+- This container has no GTK4 or libfuse3 development headers.  The full GTK
+  executable and live kernel FUSE mount must be built and exercised on the Pi
+  using TESTING-1.0.0.md before the package is installed over a working copy.
+
+Previous release audit
+----------------------
+
+Directory Open 0.5.0 public-source audit
+
+Public application identity:
+  Directory Open / DOpen
+  executable: dopen
+  application ID: org.dopen.dopen
+
+Fresh DOpen configuration:
+  ~/.config/dopen/
+
+Cloud configuration and credentials remain owned by rclone:
+  ~/.config/rclone/rclone.conf
+
+The release tree must not contain personal drive assignments,
+rclone credentials, OAuth tokens, Cloud cache data or absolute developer home
+paths. The package must not overwrite an existing buttons.ini or drives.ini.
+
+0.5.0-specific checks:
+- install-dependencies.sh obtains rclone from the official upstream installer,
+  rather than installing the outdated distro rclone package.
+- Protect and ToolTypes internal custom commands use the explicit dopen: prefix.
+- Sync Preview always uses rsync dry-run mode and performs no filesystem changes.
+- Cloud listings continue to skip thumbnails and per-entry Amiga companion probes.
+
+- No GTK bookmark source or bookmark command is packaged.
+- Cloud remotes are displayed in the main Drives list but are not editable as local assigns.
+- Cloud account configuration is opened only from the top Settings menu.
+
+0.6.1 archive-navigation checks:
+- Supported archive extensions are intercepted by the lister before default-app launch.
+- Archive browsing uses a private temporary read-only directory and removes it when leaving the view.
+- Archive Actions retains a reference to the original backing archive while browsing.
+- Built-in Archive labels migrate to Archive Actions without modifying editable custom buttons.
+- The Ctrl alternate table contains no Copy command; Copy remains only on the normal bank.
+Directory Open 1.0.0 PFS3 integration audit
+============================================
+
+Baseline:
+- DOpen 0.6.1 source archive.
+- Exact libPFS3 0.14.0 reader/writer sources from the completed real-world
+  qualification suite.
+
+Checks completed in the build environment:
+- New dopen-pfs3fs source compiled as strict C11 with
+  -Wall -Wextra -Wpedantic -Werror.
+- All DOpen C/H translation units passed C grammar parsing after expanding the
+  GLib cleanup-attribute macros that the parser does not preprocess.
+- Raw 8 MiB PFS3 image probe: PASS.
+- Real RDB system.hdf partition probe (PDS\0 outer type, PFS\1 root): PASS.
+- Unsupported/non-PFS image refusal: PASS.
+- FUSE adapter create/write/flush/read/rename/stat/unlink/rmdir sequence: PASS.
+- Post-adapter complete libPFS3 image audit: PASS.
+- Full/reserve-limit write translated to ENOSPC: PASS.
+- Full-volume image remained structurally valid after refusal and cleanup: PASS.
+- Cooperative lock refusal while another process held the HDF: PASS.
+- Writable pre-mount backup fsync, publication and byte comparison: PASS.
+- No .partial backup was published as a valid .bak: PASS.
+- Shell syntax checks for build/install/package scripts: PASS.
+
+Environment boundary:
+- This container does not include GTK4/libfuse3 development headers, so the
+  complete GTK application could not be linked here. The mount helper was
+  compiled against an ABI-shaped FUSE3 test header and its real libPFS3 code;
+  the Pi build uses Debian/Raspberry Pi OS libgtk-4-dev and libfuse3-dev.
+
+Runtime acceptance remains TESTING-1.0.0.md on the target Pi, especially the
+real kernel FUSE mount, DOpen drag/copy workflow and Amiberry round trip.
+
+Previous source audit
+---------------------
