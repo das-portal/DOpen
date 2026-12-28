@@ -29,7 +29,7 @@ jobs:
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: dopen-1.0.2-dev2-${{ matrix.target }}
+          name: dopen-1.0.2-dev3-${{ matrix.target }}
           path: dist/
   mounted:
     runs-on: ubuntu-24.04
@@ -47,8 +47,8 @@ jobs:
           bash build.sh
           make -C upstream -j2 pfs3rw pfs3tool extras/pfs3check-0.15.0/build/pfs3check
           cp build/dopen-pfs3fs upstream/fusepfs3
-          cc -std=c11 -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
-          cc -std=c11 -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
           timeout 60 xvfb-run -a dbus-run-session build/operations-regression
           export XDG_DATA_HOME="$(mktemp -d)"
           export XDG_CONFIG_HOME="$(mktemp -d)"

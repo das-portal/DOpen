@@ -24,13 +24,14 @@ int main(int argc,char **argv)
     gtk_init();
     g_assert_cmpint(argc,==,2);
     g_autoptr(GFile) image = g_file_new_for_commandline_arg(argv[1]);
-    char *tmp = g_dir_make_tmp("dopen-test-XXXXXX",NULL);
+    g_autofree char *original_dir = g_get_current_dir();
+    g_autofree char *tmp = g_dir_make_tmp("dopen-test-XXXXXX",NULL);
     g_assert_nonnull(tmp);
     g_assert_cmpint(g_chdir(tmp),==,0);
     DOpenOperationContext ctx = {0};
     ConflictState conflicts = {0};
     UndoEntry *undo = undo_entry_new("Move");
-    GError *error = NULL;
+    g_autoptr(GError) error = NULL;
     g_assert_cmpint(g_mkdir("drawer",0700),==,0);
     g_assert_cmpint(symlink("drawer","alias"),==,0);
     g_assert_true(transfer_overlaps(g_file_new_for_path("drawer"),g_file_new_for_path("alias/subdir"),TRUE));
@@ -38,12 +39,13 @@ int main(int argc,char **argv)
     g_assert_true(transfer_overlaps(g_file_new_for_path("alias/inside"),g_file_new_for_path("drawer"),FALSE));
     g_assert_true(g_file_set_contents("source","original",-1,NULL));
     g_assert_true(g_file_set_contents("source.uaem","meta",-1,NULL));
-    GFile *source = g_file_new_for_path("source"), *dest = g_file_new_for_path("dest");
+    g_autoptr(GFile) source = g_file_new_for_path("source");
+    g_autoptr(GFile) dest = g_file_new_for_path("dest");
     g_assert_cmpint(transfer_one_to_target(&ctx,source,dest,TRUE,TRUE,"Move",
                     &conflicts,undo,&error),==,TRANSFER_FAILED);
     g_assert_error(error,G_IO_ERROR,G_IO_ERROR_FAILED);
     g_clear_error(&error);
-    char *contents = NULL;
+    g_autofree char *contents = NULL;
     g_assert_true(g_file_get_contents("dest",&contents,NULL,NULL));
     g_assert_cmpstr(contents,==,"original");
     g_print("PASS overlap and failed sidecar rollback\n");
@@ -61,7 +63,7 @@ int main(int argc,char **argv)
     DOpenPFS3Manager *m = dopen_pfs3_manager_new(window,left,right,drives);
     g_assert_true(dopen_pfs3_browse(m,image,left));
     gint64 until = g_get_monotonic_time()+30*G_TIME_SPAN_SECOND;
-    GFile *dir = NULL;
+    g_autoptr(GFile) dir = NULL;
     while (g_get_monotonic_time()<until) {
         g_main_context_iteration(NULL,FALSE);
         g_clear_object(&dir);
@@ -75,7 +77,7 @@ int main(int argc,char **argv)
     g_assert_cmpint(statfs(g_file_peek_path(dir), &fs), ==, 0);
     g_assert_cmpuint(fs.f_type, ==, FUSE_SUPER_MAGIC);
     g_assert_false(dopen_lister_is_read_only(left));
-    GFile *file = g_file_get_child(dir,"DOpenTest");
+    g_autoptr(GFile) file = g_file_get_child(dir,"DOpenTest");
     g_assert_true(copy_tree_to(dest,file,G_FILE_COPY_NONE,&error));
     g_assert_no_error(error);
     g_clear_pointer(&contents, g_free);
@@ -91,6 +93,12 @@ int main(int argc,char **argv)
     g_assert_false(g_file_query_exists(dir,NULL));
     dopen_pfs3_manager_free(m);
     gtk_window_destroy(window);
+    undo_entry_free(undo);
+    dopen_operation_context_clear(&ctx);
+    g_assert_cmpint(g_chdir(original_dir), ==, 0);
+    g_autoptr(GFile) temp_dir = g_file_new_for_path(tmp);
+    g_assert_true(delete_tree_file(temp_dir, &error));
+    g_assert_no_error(error);
     g_print("PASS GTK writable mount, copy, second pane reuse and eject\n");
     return 0;
 }

@@ -1,6 +1,6 @@
 # Directory Open changelog
 
-## 1.0.2~dev2 — LibPFS3 integration and audit
+## 1.0.2~dev3 — LibPFS3 integration and audit
 
 - Bundle LibPFS3 0.17.0-dev3 and its FUSE helper, including strict path parsing,
   write transactions, image locking and large HDF support.

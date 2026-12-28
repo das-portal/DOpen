@@ -4,6 +4,14 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
+static gboolean regression_g_file_copy(GFile *source,
+                                       GFile *destination,
+                                       GFileCopyFlags flags,
+                                       GCancellable *cancellable,
+                                       GFileProgressCallback progress_callback,
+                                       gpointer progress_data,
+                                       GError **error);
+
 #define g_file_copy regression_g_file_copy
 #include "../src/operations.c"
 #undef g_file_copy
@@ -19,8 +27,10 @@ regression_g_file_copy(GFile *source,
                        gpointer progress_data,
                        GError **error)
 {
+    g_autofree char *destination_basename = g_file_get_basename(destination);
+
     if (fail_main_copy_and_create_sidecar &&
-        g_strcmp0(g_file_get_basename(destination), "target") == 0) {
+        g_strcmp0(destination_basename, "target") == 0) {
         g_autofree char *destination_path = g_file_get_path(destination);
         g_autofree char *sidecar_path = g_strconcat(destination_path, ".uaem", NULL);
         GError *sidecar_error = NULL;

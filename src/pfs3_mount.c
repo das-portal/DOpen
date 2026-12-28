@@ -343,6 +343,10 @@ static gboolean unmount_one(PFS3Mount *mount)
     if (mount->ready) {
         ami_drives_remove_temporary_mount(manager->drives, mount->mount_path);
         dopen_unregister_temporary_assign(mount->mount_path);
+    } else if (mount->poll_id != 0) {
+        dopen_lister_set_status(mount->target, "Stopped opening PFS3 volume.");
+        if (mount->second_target != NULL)
+            dopen_lister_set_status(mount->second_target, "Stopped opening PFS3 volume.");
     }
     (void)g_subprocess_wait(mount->process, NULL, NULL);
     return TRUE;
@@ -595,7 +599,8 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     ImageDialogData *data = g_new0(ImageDialogData, 1);
     g_autofree char *image_path = g_file_get_path(image);
     g_autofree char *key = backup_preference_key(image);
-    gboolean have_existing = find_mount(manager, image_path) != NULL;
+    PFS3Mount *existing = find_mount(manager, image_path);
+    gboolean have_existing = existing != NULL;
 
     for (guint i = 0; i < partitions->len; i++) {
         PFS3Partition *partition = g_ptr_array_index(partitions, i);
@@ -607,7 +612,8 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     if (have_existing) {
         gtk_widget_set_visible(skip_backup, FALSE);
         gtk_widget_set_sensitive(read_only, FALSE);
-        gtk_dialog_add_button(GTK_DIALOG(dialog), "Eject mounted partition", 1001);
+        gtk_dialog_add_button(GTK_DIALOG(dialog),
+            existing->poll_id != 0 ? "Cancel opening" : "Eject mounted partition", 1001);
     }
     gtk_widget_set_margin_start(box, 14); gtk_widget_set_margin_end(box, 14);
     gtk_widget_set_margin_top(box, 12); gtk_widget_set_margin_bottom(box, 12);

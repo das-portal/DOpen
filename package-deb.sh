@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=1.0.2~dev2
+version=1.0.2~dev3
 architecture=$(dpkg --print-architecture)
 project_root=$(pwd)
 stage="$project_root/package-root"
