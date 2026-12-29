@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=1.0.2~dev3
+version=1.0.2~dev4
 architecture=$(dpkg --print-architecture)
 project_root=$(pwd)
 stage="$project_root/package-root"
@@ -50,7 +50,7 @@ Depends: $deps, fuse3, python3
 Maintainer: DOpen Project
 Description: Directory Open dual-lister with PFS3 HDF mounting
  Fast GTK4 dual-pane file manager with archive, cloud, Amiga metadata and
- read-only/writable PFS3 HDF support. Writable mounts default to a verified backup.
+ read-only/writable PFS3 HDF support. Writable mounts use LibPFS3 transaction journals.
 EOF
 
 dpkg-deb --root-owner-group --build "$stage" "$output"

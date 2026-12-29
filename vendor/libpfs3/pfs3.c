@@ -317,6 +317,13 @@ int pfs3_scan_partitions(struct pfs3_image *image,
             out->dostype = env[16];
             out->rdb_block_size = rdb_block_size;
             out->fs_block_size = env[1] >= 128 && env[1] <= 16384 ? env[1] * 4u : rdb_block_size;
+            if (env[4] > 1u && out->fs_block_size < 4096u) {
+                uint64_t logical = (uint64_t)out->fs_block_size * env[4];
+                /* PFS3aio rounds the sectors-per-block geometry down to a power of two. */
+                out->fs_block_size = logical >= 4096u ? 4096u :
+                                     logical >= 2048u ? 2048u :
+                                     logical >= 1024u ? 1024u : 512u;
+            }
             out->offset_bytes = start_bytes;
             out->size_bytes = size_bytes;
         }
@@ -398,7 +405,8 @@ static bool root_candidate(struct pfs3_image *image,
         return false;
     }
     boot_id = be32(boot);
-    if (boot_id != PFS3_ID_PFS1 && boot_id != PFS3_ID_PFS2) {
+    if (boot_id != PFS3_ID_PFS1 && boot_id != PFS3_ID_PFS2 &&
+        boot_id != PFS3_ID_PFS3) {
         return false;
     }
     root_offset = partition_offset + (uint64_t)ROOT_BLOCK_NUMBER * block_size;
@@ -408,7 +416,8 @@ static bool root_candidate(struct pfs3_image *image,
     root_id = be32(root);
     reserved_size = be16(root + 64);
     root_cluster = be16(root + 66);
-    if (root_id != PFS3_ID_PFS1 && root_id != PFS3_ID_PFS2) {
+    if (root_id != PFS3_ID_PFS1 && root_id != PFS3_ID_PFS2 &&
+        root_id != PFS3_ID_PFS3) {
         return false;
     }
     if (!is_power_of_two_u32(reserved_size) || reserved_size < 512 ||
@@ -525,6 +534,16 @@ static bool choose_partition(struct pfs3_volume *volume,
     if (!root_candidate(image, volume->partition.offset_bytes,
                         volume->partition.size_bytes,
                         volume->partition.fs_block_size, candidate)) {
+        /* Older PFS handlers ignored SectorsPerBlock. Use the physical geometry
+         * only when a root at that geometry is actually present. */
+        if (!options->block_size_set &&
+            volume->partition.rdb_block_size < volume->partition.fs_block_size &&
+            root_candidate(image, volume->partition.offset_bytes,
+                           volume->partition.size_bytes,
+                           volume->partition.rdb_block_size, candidate)) {
+            volume->partition.fs_block_size = volume->partition.rdb_block_size;
+            return true;
+        }
         set_error(error,
                   "partition %u (%s) does not contain a recognised PFS3 volume using block size %" PRIu32,
                   volume->partition.index, volume->partition.name,
@@ -532,6 +551,20 @@ static bool choose_partition(struct pfs3_volume *volume,
         return false;
     }
     return true;
+}
+
+uint64_t pfs3_file_size_limit(const struct pfs3_volume *volume)
+{
+    bool pfs3_root;
+    if (!volume || !volume->image) return 0;
+    pfs3_root = volume->root.disk_type == PFS3_ID_PFS3;
+    if (pfs3_root != pfs3_directory_indexing(volume)) return 0;
+    if (volume->large_file) {
+        return (volume->root.disk_type == PFS3_ID_PFS2 || pfs3_root) && volume->dir_extension
+             ? PFS3_MAX_LARGE_FILE_SIZE : 0;
+    }
+    return volume->root.disk_type == PFS3_ID_PFS1 || volume->root.disk_type == PFS3_ID_PFS2 || pfs3_root
+         ? PFS3_MAX_STANDARD_FILE_SIZE : 0;
 }
 
 bool pfs3_volume_open(struct pfs3_volume *volume,
@@ -549,12 +582,17 @@ bool pfs3_volume_open(struct pfs3_volume *volume,
         return false;
     }
     volume->fs_block_size = volume->partition.fs_block_size;
-    if (!volume_read_blocks(volume, ROOT_BLOCK_NUMBER, 1, root, error)) {
+    if (!volume_read_bytes(volume, (uint64_t)ROOT_BLOCK_NUMBER * volume->fs_block_size,
+                           root, sizeof(root), error)) {
         return false;
     }
 
     volume->root.disk_type = be32(root + 0);
     volume->root.options = be32(root + 4);
+    if ((volume->root.disk_type == PFS3_ID_PFS3) != pfs3_directory_indexing(volume)) {
+        set_error(error, "PFS\\3 root type and MODE_INDEXING must agree");
+        return false;
+    }
     volume->root.datestamp = be32(root + 8);
     volume->root.creation_day = be16(root + 12);
     volume->root.creation_minute = be16(root + 14);
@@ -596,13 +634,51 @@ bool pfs3_volume_open(struct pfs3_volume *volume,
     volume->dir_extension = (volume->root.options & PFS3_MODE_DIR_EXTENSION) != 0;
     volume->large_file = (volume->root.options & PFS3_MODE_LARGEFILE) != 0;
 
+    /* Native larger logical blocks use a physical-sector count in the root.
+     * A raw image can also carry an older formatter's logical count. */
+    if (volume->fs_block_size > 512u) {
+        uint64_t partition_blocks = volume->partition.size_bytes / volume->fs_block_size;
+        uint64_t root_blocks = volume->root.disksize_blocks;
+        uint32_t sector = volume->partition.rdb_block_size;
+        if (volume->partition.index && (volume->root.options & PFS3_MODE_SIZEFIELD)) {
+            if (partition_blocks > UINT32_MAX ||
+                volume->partition.offset_bytes % volume->fs_block_size ||
+                volume->partition.size_bytes % volume->fs_block_size ||
+                root_blocks * sector != volume->partition.size_bytes) {
+                set_error(error, "PFS3 root size or logical block alignment does not match the RDB partition");
+                return false;
+            }
+            volume->root.disksize_blocks = (uint32_t)partition_blocks;
+        } else if (root_blocks > partition_blocks && root_blocks % partition_blocks == 0u &&
+            is_power_of_two_u32((uint32_t)(root_blocks / partition_blocks)) &&
+            root_blocks / partition_blocks <= volume->fs_block_size / 512u) {
+            volume->root.disksize_blocks = (uint32_t)partition_blocks;
+        }
+    }
+
     for (i = 0; i < 99; ++i) {
         volume->small_index_blocks[i] = be32(root + 116 + i * 4u);
     }
 
-    if (volume->super_index) {
+    if (pfs3_directory_indexing(volume) &&
+        (!pfs3_file_size_limit(volume) ||
+         !(volume->root.options & PFS3_MODE_HARDDISK) ||
+         volume->reserved_block_size > 4096u ||
+         !volume->root.disksize_blocks ||
+         volume->root.disksize_blocks > volume->partition.size_bytes / volume->fs_block_size ||
+         volume->root.first_reserved > volume->root.last_reserved ||
+         volume->root.last_reserved >= volume->root.disksize_blocks ||
+         volume->root.extension_block < volume->root.first_reserved ||
+         (uint64_t)volume->root.extension_block + volume->reserved_cluster >
+          (uint64_t)volume->root.last_reserved + 1u ||
+         (volume->root.extension_block - volume->root.first_reserved) % volume->reserved_cluster)) {
+        set_error(error, "invalid indexed PFS3 volume geometry or file-size format");
+        return false;
+    }
+
+    if (volume->super_index || pfs3_directory_indexing(volume)) {
         if (!(volume->root.options & PFS3_MODE_EXTENSION) || !volume->root.extension_block) {
-            set_error(error, "SUPERINDEX is enabled but no root extension is present");
+            set_error(error, "PFS3 options require a root extension");
             return false;
         }
         extension = malloc(volume->reserved_block_size);
@@ -620,10 +696,12 @@ bool pfs3_volume_open(struct pfs3_volume *volume,
             free(extension);
             return false;
         }
-        volume->anode_roving_sequence = be16(extension + 50);
-        volume->anode_roving_valid = true;
-        for (i = 0; i < 16; ++i) {
-            volume->super_index_blocks[i] = be32(extension + 64 + i * 4u);
+        if (volume->super_index) {
+            volume->anode_roving_sequence = be16(extension + 50);
+            volume->anode_roving_valid = true;
+            for (i = 0; i < 16; ++i) {
+                volume->super_index_blocks[i] = be32(extension + 64 + i * 4u);
+            }
         }
         free(extension);
     }
@@ -779,31 +857,60 @@ out:
     return ok;
 }
 
-static uint16_t parse_extended_size_high(const uint8_t *entry, size_t entry_size)
+bool pfs3_dir_size_high(const uint8_t *extra, size_t length,
+                       size_t *offset, uint16_t *high)
 {
     uint16_t flags;
     size_t cursor;
-    unsigned field;
 
-    if (entry_size < 22) {
-        return 0;
-    }
-    flags = be16(entry + entry_size - 2);
-    cursor = entry_size - 2;
-    for (field = 0; field <= 10; ++field) {
-        if (flags & (1u << field)) {
-            if (cursor < 2) {
-                return 0;
-            }
-            cursor -= 2;
-            if (field == 10) {
-                return be16(entry + cursor);
-            }
+    *offset = 0;
+    *high = 0;
+    if (!length) return true;
+    if (length < 2u || (length & 1u)) return false;
+
+    /* The flags are last. Present fields are packed in descending bit order. */
+    flags = be16(extra + length - 2u);
+    cursor = length - 2u;
+    for (unsigned bit = 1u; bit <= UINT16_MAX; bit <<= 1) {
+        if (!(flags & bit) && bit != PFS3_DIR_SIZE_HIGH_FLAG) continue;
+        if (flags & bit) {
+            if (cursor < 2u) return false;
+            cursor -= 2u;
+        }
+        if (bit == PFS3_DIR_SIZE_HIGH_FLAG) {
+            *offset = cursor;
+            if (flags & bit) *high = be16(extra + cursor);
         }
     }
-    return 0;
+    return cursor == 0u;
 }
 
+bool pfs3_indexed_dir_block(const struct pfs3_volume *volume, uint32_t directory,
+                            uint32_t block_number, bool head, const uint8_t *block,
+                            uint16_t *tag, struct pfs3_error *error)
+{
+    *tag = be16(block + 2u);
+    if (block_number < volume->root.first_reserved ||
+        (uint64_t)block_number + volume->reserved_cluster > (uint64_t)volume->root.last_reserved + 1u ||
+        (block_number - volume->root.first_reserved) % volume->reserved_cluster ||
+        be32(block + 12u) != directory ||
+        (*tag && (head || *tag < PFS3_IX_TAG_LEAF))) {
+        set_error(error, "invalid indexed directory block %" PRIu32 " (owner or tag)", block_number);
+        return false;
+    }
+    if (*tag >= PFS3_IX_TAG_ROOT &&
+        (be16(block + PFS3_DIR_HEADER_SIZE) != 0u ||
+         be16(block + PFS3_DIR_HEADER_SIZE + 2u) >
+         (volume->reserved_block_size - PFS3_DIR_HEADER_SIZE - PFS3_IX_NODE_HEADER_SIZE) /
+          PFS3_IX_ITEM_SIZE)) {
+        set_error(error, "invalid index metadata in directory block %" PRIu32, block_number);
+        return false;
+    }
+    return true;
+}
+
+/* The native anode walk sees all real entries even when the head has no
+ * anchor during a shadow rebuild, or the anchored index predates the epoch. */
 bool pfs3_list_directory(struct pfs3_volume *volume,
                          uint32_t directory_anode,
                          pfs3_list_callback callback,
@@ -812,7 +919,9 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
 {
     uint32_t current = directory_anode;
     uint32_t chain_steps = 0;
+    uint32_t cycle_mark = directory_anode, cycle_span = 1u, cycle_steps = 0u;
     uint64_t directory_blocks = 0;
+    bool indexed = pfs3_directory_indexing(volume);
     uint8_t *block = malloc(volume->reserved_block_size);
 
     if (!block) {
@@ -837,14 +946,19 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
             free(block);
             return false;
         }
-        if (anode.next == current) {
-            set_error(error, "self-referencing anode %" PRIu32, current);
+        if (indexed && anode.clustersize != 1u) {
+            set_error(error, "unsupported multi-block indexed directory anode %" PRIu32, current);
+            free(block);
+            return false;
+        }
+        if (anode.next == current || (indexed && anode.next && anode.next == cycle_mark)) {
+            set_error(error, "cyclic directory anode chain at %" PRIu32, current);
             free(block);
             return false;
         }
 
         for (block_offset = 0; block_offset < anode.clustersize; ++block_offset) {
-            size_t position = 20;
+            size_t position = PFS3_DIR_HEADER_SIZE;
             if (++directory_blocks > MAX_DIRECTORY_BLOCKS) {
                 set_error(error, "directory contains too many blocks");
                 free(block);
@@ -860,6 +974,15 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
                 free(block);
                 return false;
             }
+            if (indexed) {
+                uint16_t tag;
+                if (!pfs3_indexed_dir_block(volume, directory_anode, anode.block_number,
+                                            directory_blocks == 1u, block, &tag, error)) {
+                    free(block);
+                    return false;
+                }
+                if (tag >= PFS3_IX_TAG_ROOT) continue;
+            }
 
             while (position < volume->reserved_block_size) {
                 uint8_t next = block[position];
@@ -872,14 +995,17 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
                 if (next == 0) {
                     break;
                 }
-                if (next < 20 || position + next > volume->reserved_block_size) {
+                if (next < 20 || position + next > volume->reserved_block_size ||
+                    (indexed && ((next & 1u) || position + next == volume->reserved_block_size))) {
                     set_error(error, "invalid directory entry size %u at block offset %zu",
                               (unsigned)next, position);
                     free(block);
                     return false;
                 }
                 name_length = block[position + 17];
-                if (name_length > PFS3_MAX_NAME || 18u + name_length > next) {
+                if (name_length > PFS3_MAX_NAME || 18u + name_length > next ||
+                    (indexed && (!name_length || 18u + name_length == next ||
+                                 memchr(block + position + 18u, 0, name_length)))) {
                     set_error(error, "invalid filename length %zu in directory entry", name_length);
                     free(block);
                     return false;
@@ -901,6 +1027,11 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
                     comment_length = block[comment_offset];
                     if (comment_length > sizeof(entry.comment) - 1 ||
                         comment_offset + 1u + comment_length > position + next) {
+                        if (indexed) {
+                            set_error(error, "invalid comment length in indexed directory entry");
+                            free(block);
+                            return false;
+                        }
                         comment_length = 0;
                     }
                     if (comment_length) {
@@ -909,7 +1040,16 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
                     }
                 }
                 if (volume->large_file) {
-                    entry.size |= (uint64_t)parse_extended_size_high(block + position, next) << 32;
+                    size_t base = (20u + name_length + comment_length) & ~(size_t)1u;
+                    size_t word;
+                    uint16_t high;
+                    if (base > next ||
+                        !pfs3_dir_size_high(block + position + base, next - base, &word, &high)) {
+                        set_error(error, "malformed large-file directory extension");
+                        free(block);
+                        return false;
+                    }
+                    entry.size |= (uint64_t)high << 32;
                 }
 
                 rc = callback(&entry, userdata);
@@ -921,10 +1061,38 @@ bool pfs3_list_directory(struct pfs3_volume *volume,
             }
         }
         current = anode.next;
+        if (indexed && ++cycle_steps == cycle_span) {
+            cycle_mark = current;
+            cycle_span *= 2u;
+            cycle_steps = 0u;
+        }
     }
 
     free(block);
     return true;
+}
+
+static uint8_t index_upper(uint8_t c)
+{
+    if ((c >= 0x61u && c <= 0x7au) || (c >= 0xe0u && c <= 0xf6u) ||
+        (c >= 0xf8u && c <= 0xfeu)) return (uint8_t)(c - 0x20u);
+    return c;
+}
+
+int pfs3_index_name_compare(const char *a, const char *b)
+{
+    while (*a && *b) {
+        int difference = (int)index_upper((uint8_t)*a++) - (int)index_upper((uint8_t)*b++);
+        if (difference) return difference;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+uint32_t pfs3_index_name_hash(const uint8_t *name, size_t length)
+{
+    uint32_t hash = 0u;
+    for (size_t i = 0; i < length; ++i) hash = hash * 33u + index_upper(name[i]);
+    return hash;
 }
 
 static int name_compare(const char *a, const char *b)
@@ -942,13 +1110,15 @@ static int name_compare(const char *a, const char *b)
 struct lookup_context {
     const char *component;
     struct pfs3_dir_entry *result;
+    bool indexed;
     bool found;
 };
 
 static int lookup_callback(const struct pfs3_dir_entry *entry, void *userdata)
 {
     struct lookup_context *ctx = userdata;
-    if (name_compare(entry->name, ctx->component) == 0) {
+    if ((ctx->indexed ? pfs3_index_name_compare(entry->name, ctx->component)
+                      : name_compare(entry->name, ctx->component)) == 0) {
         *ctx->result = *entry;
         ctx->found = true;
         return 1;
@@ -1020,6 +1190,7 @@ bool pfs3_lookup_path(struct pfs3_volume *volume,
         memset(&ctx, 0, sizeof(ctx));
         ctx.component = cursor;
         ctx.result = &current;
+        ctx.indexed = pfs3_directory_indexing(volume);
         if (!pfs3_list_directory(volume, directory, lookup_callback, &ctx, error)) {
             return false;
         }

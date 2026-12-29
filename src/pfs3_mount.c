@@ -27,7 +27,6 @@ typedef struct {
     char *label;
     int partition;
     gboolean writable;
-    gboolean backup_skipped;
     DOpenLister *target;
     DOpenLister *second_target;
     GSubprocess *process;
@@ -44,10 +43,8 @@ struct _DOpenPFS3Manager {
     DOpenLister *right;
     AmiDrives *drives;
     GPtrArray *mounts; /* PFS3Mount* */
-    GHashTable *skip_backup_images; /* File identities explicitly selected in Image Actions. */
     char *helper;
     char *mount_root;
-    char *backup_root;
 };
 
 typedef struct {
@@ -57,7 +54,6 @@ typedef struct {
     DOpenLister *default_target;
     GtkWidget *partition_selector;
     GtkWidget *writable;
-    GtkWidget *skip_backup;
     GtkWidget *opposite_target;
 } ImageDialogData;
 
@@ -277,16 +273,6 @@ static PFS3Mount *find_mount(DOpenPFS3Manager *manager, const char *path)
     return NULL;
 }
 
-static char *backup_preference_key(GFile *image)
-{
-    g_autofree char *path = g_file_get_path(image);
-    GStatBuf info;
-
-    if (path == NULL || g_stat(path, &info) != 0) return NULL;
-    return g_strdup_printf("%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT,
-                           (guint64)info.st_dev, (guint64)info.st_ino);
-}
-
 static void open_parent_if_mounted(DOpenLister *lister, PFS3Mount *mount)
 {
     g_autoptr(GFile) current = dopen_lister_get_current_dir(lister);
@@ -387,9 +373,7 @@ static gboolean poll_mount_ready(gpointer user_data)
     mount->polls++;
     if (!mount->exited && mountpoint_is_active(mount->mount_path)) {
         const char *status = mount->writable
-            ? (mount->backup_skipped
-                ? "Writable PFS3 working copy mounted. Eject to close safely."
-                : "Writable PFS3 mounted with a verified backup. Eject to close safely.")
+            ? "Writable PFS3 mounted. Eject to close safely."
             : "PFS3 mounted read-only.";
         mount->poll_id = 0;
         mount->ready = TRUE;
@@ -420,12 +404,6 @@ static gboolean poll_mount_ready(gpointer user_data)
         g_ptr_array_remove(manager->mounts, mount);
         return G_SOURCE_REMOVE;
     }
-    if (mount->writable && !mount->backup_skipped && mount->polls % 10 == 0) {
-        g_autofree char *status = g_strdup_printf(
-            "Creating and verifying the complete HDF backup before mounting… %u seconds elapsed",
-            mount->polls / 10);
-        dopen_lister_set_status(mount->target, status);
-    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -443,7 +421,6 @@ static void open_existing_mount(PFS3Mount *mount, DOpenLister *target)
 
 static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
                         PFS3Partition *partition, gboolean writable,
-                        gboolean skip_backup,
                         DOpenLister *target)
 {
     g_autofree char *image_path = g_file_get_path(image);
@@ -479,7 +456,6 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
                                 ? partition->name : "PFS3");
     mount->partition = partition->index;
     mount->writable = writable;
-    mount->backup_skipped = writable && skip_backup;
     mount->target = target;
     argv = g_ptr_array_new_with_free_func(g_free);
     g_ptr_array_add(argv, g_strdup(manager->helper));
@@ -492,12 +468,7 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
     }
     if (writable) {
         g_ptr_array_add(argv, g_strdup("--read-write"));
-        if (skip_backup) {
-            g_ptr_array_add(argv, g_strdup("--no-backup"));
-        } else {
-            g_ptr_array_add(argv, g_strdup("--backup-dir"));
-            g_ptr_array_add(argv, g_strdup(manager->backup_root));
-        }
+        g_ptr_array_add(argv, g_strdup("--no-backup"));
     } else g_ptr_array_add(argv, g_strdup("--read-only"));
     g_ptr_array_add(argv, NULL);
     launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
@@ -514,11 +485,7 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
     g_subprocess_communicate_async(mount->process, NULL, NULL, helper_finished, NULL);
     g_ptr_array_add(manager->mounts, mount);
     dopen_lister_set_status(target,
-        writable
-            ? (skip_backup
-                ? "Opening disposable HDF copy writable without creating another backup…"
-                : "Creating and verifying the complete HDF backup before mounting…")
-            : "Opening PFS3 image read-only…");
+        writable ? "Opening PFS3 image writable…" : "Opening PFS3 image read-only…");
     mount->poll_id = g_timeout_add(100, poll_mount_ready, mount);
 }
 
@@ -537,25 +504,14 @@ static void image_dialog_response(GtkDialog *dialog, int response, gpointer user
         int active = gtk_combo_box_get_active(GTK_COMBO_BOX(data->partition_selector));
         guint selected = active >= 0 ? (guint)active : 0;
         gboolean writable = gtk_check_button_get_active(GTK_CHECK_BUTTON(data->writable));
-        gboolean skip_backup = writable &&
-            gtk_check_button_get_active(GTK_CHECK_BUTTON(data->skip_backup));
         DOpenLister *target = data->default_target;
         if (gtk_check_button_get_active(GTK_CHECK_BUTTON(data->opposite_target)))
             target = data->default_target == data->manager->left
                 ? data->manager->right : data->manager->left;
         if (selected < data->partitions->len) {
-            if (writable && gtk_widget_get_visible(data->skip_backup)) {
-                g_autofree char *key = backup_preference_key(data->image);
-                if (key != NULL) {
-                    if (skip_backup)
-                        g_hash_table_add(data->manager->skip_backup_images, g_steal_pointer(&key));
-                    else
-                        g_hash_table_remove(data->manager->skip_backup_images, key);
-                }
-            }
             begin_mount(data->manager, data->image,
                         g_ptr_array_index(data->partitions, selected),
-                        writable, skip_backup, target);
+                        writable, target);
         }
     } else if (response == 1001) {
         g_autofree char *path = g_file_get_path(data->image);
@@ -566,16 +522,6 @@ static void image_dialog_response(GtkDialog *dialog, int response, gpointer user
         }
     }
     close_dialog_later(dialog);
-}
-
-static void writable_mode_toggled(GtkCheckButton *button, gpointer user_data)
-{
-    GtkCheckButton *skip_backup = GTK_CHECK_BUTTON(user_data);
-    gboolean writable = gtk_check_button_get_active(button);
-
-    gtk_widget_set_sensitive(GTK_WIDGET(skip_backup), writable);
-    if (!writable)
-        gtk_check_button_set_active(skip_backup, FALSE);
 }
 
 static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
@@ -591,14 +537,11 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     GtkWidget *mode_label = gtk_label_new("Access");
     GtkWidget *read_only = gtk_check_button_new_with_label("Read-only");
     GtkWidget *writable = gtk_check_button_new_with_label("Read & write");
-    GtkWidget *skip_backup = gtk_check_button_new_with_label(
-        "Working copy already backed up — skip extra backup");
     GtkWidget *target_label = gtk_label_new("Open in");
     GtkWidget *current = gtk_check_button_new_with_label("This lister");
     GtkWidget *opposite = gtk_check_button_new_with_label("Opposite lister");
     ImageDialogData *data = g_new0(ImageDialogData, 1);
     g_autofree char *image_path = g_file_get_path(image);
-    g_autofree char *key = backup_preference_key(image);
     PFS3Mount *existing = find_mount(manager, image_path);
     gboolean have_existing = existing != NULL;
 
@@ -610,7 +553,6 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(partition_selector), text);
     }
     if (have_existing) {
-        gtk_widget_set_visible(skip_backup, FALSE);
         gtk_widget_set_sensitive(read_only, FALSE);
         gtk_dialog_add_button(GTK_DIALOG(dialog),
             existing->poll_id != 0 ? "Cancel opening" : "Eject mounted partition", 1001);
@@ -629,24 +571,18 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     gtk_check_button_set_group(GTK_CHECK_BUTTON(writable), GTK_CHECK_BUTTON(read_only));
     gtk_check_button_set_active(GTK_CHECK_BUTTON(browse_only ? read_only : writable), TRUE);
     gtk_widget_set_sensitive(writable, !browse_only && !have_existing);
-    gtk_widget_set_sensitive(skip_backup, !browse_only);
-    gtk_check_button_set_active(GTK_CHECK_BUTTON(skip_backup),
-        !browse_only && !have_existing && key != NULL &&
-        g_hash_table_contains(manager->skip_backup_images, key));
-    g_signal_connect(writable, "toggled", G_CALLBACK(writable_mode_toggled),
-                     skip_backup);
     gtk_check_button_set_group(GTK_CHECK_BUTTON(opposite), GTK_CHECK_BUTTON(current));
     gtk_check_button_set_active(GTK_CHECK_BUTTON(current), TRUE);
     gtk_box_append(GTK_BOX(box), partition_label); gtk_box_append(GTK_BOX(box), partition_selector);
     gtk_box_append(GTK_BOX(box), mode_label); gtk_box_append(GTK_BOX(box), read_only);
-    gtk_box_append(GTK_BOX(box), writable); gtk_box_append(GTK_BOX(box), skip_backup);
+    gtk_box_append(GTK_BOX(box), writable);
     gtk_box_append(GTK_BOX(box), target_label);
     gtk_box_append(GTK_BOX(box), current); gtk_box_append(GTK_BOX(box), opposite);
     gtk_box_append(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), box);
     data->manager = manager; data->image = g_object_ref(image);
     data->partitions = g_ptr_array_ref(partitions); data->default_target = target;
     data->partition_selector = partition_selector;
-    data->writable = writable; data->skip_backup = skip_backup;
+    data->writable = writable;
     data->opposite_target = opposite;
     g_object_set_data_full(G_OBJECT(dialog), "dopen-image-dialog", data,
                            (GDestroyNotify)image_dialog_data_free);
@@ -677,9 +613,7 @@ gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager, GFile *image,
     }
     if (partitions->len == 1) {
         PFS3Partition *partition = g_ptr_array_index(partitions, 0);
-        g_autofree char *key = backup_preference_key(image);
-        gboolean skip_backup = key != NULL && g_hash_table_contains(manager->skip_backup_images, key);
-        begin_mount(manager, image, partition, writable, skip_backup, target);
+        begin_mount(manager, image, partition, writable, target);
     } else show_image_dialog(manager, image, partitions, target, !writable);
     return TRUE;
 }
@@ -727,12 +661,9 @@ DOpenPFS3Manager *dopen_pfs3_manager_new(GtkWindow *window, DOpenLister *left,
     manager->window = window; manager->left = left; manager->right = right;
     manager->drives = drives;
     manager->mounts = g_ptr_array_new_with_free_func((GDestroyNotify)mount_free);
-    manager->skip_backup_images = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     manager->helper = find_helper();
     manager->mount_root = g_build_filename(runtime != NULL ? runtime : g_get_user_cache_dir(),
                                             "dopen", "pfs3-mounts", NULL);
-    manager->backup_root = g_build_filename(g_get_user_data_dir(),
-                                             "dopen", "hdf-backups", NULL);
     g_mkdir_with_parents(manager->mount_root, 0700);
     /* Use the physical spelling that the kernel records in mountinfo. */
     g_autofree char *mount_root = realpath(manager->mount_root, NULL);
@@ -740,7 +671,6 @@ DOpenPFS3Manager *dopen_pfs3_manager_new(GtkWindow *window, DOpenLister *left,
         g_free(manager->mount_root);
         manager->mount_root = g_steal_pointer(&mount_root);
     }
-    g_mkdir_with_parents(manager->backup_root, 0700);
     return manager;
 }
 
@@ -764,7 +694,6 @@ void dopen_pfs3_manager_free(DOpenPFS3Manager *manager)
     if (manager == NULL) return;
     (void)dopen_pfs3_unmount_all(manager);
     g_clear_pointer(&manager->mounts, g_ptr_array_unref);
-    g_clear_pointer(&manager->skip_backup_images, g_hash_table_unref);
-    g_free(manager->helper); g_free(manager->mount_root); g_free(manager->backup_root);
+    g_free(manager->helper); g_free(manager->mount_root);
     g_free(manager);
 }

@@ -12,8 +12,9 @@ for installer artifacts and test status.
 
 ## PFS3 in 1.0.2
 
-Includes the 0.17.0-dev3 helper. Writable images open with a verified backup.
-Use Image Actions for read-only access or to skip an extra backup on a copy.
+Includes the 0.19.0-dev1 helper. Writable images use LibPFS3 transaction
+journals without automatically copying the full HDF. Use Image Actions for
+read-only access. DOpen undo and metadata backups remain available.
 See [PFS3 mounting](PFS3-MOUNTING.md) before testing.
 
 ## 0.6.1 archive highlights

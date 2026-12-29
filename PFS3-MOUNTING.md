@@ -1,26 +1,25 @@
 # DOpen 1.0.2 development build
 
-Work on copies. Close Amiberry first. Neither program can guarantee that an
-uncooperative emulator will respect a Linux file lock.
+DOpen can browse PFS3 HDF images and raw PFS3 partitions on Linux. Writable
+mounts use LibPFS3 transactions and its `.pfs3-undo` journal for interrupted
+writes. DOpen does not create a full HDF copy before mounting. Keep a separate
+copy of valuable images before editing them.
 
-Double-click an HDF to open it in this pane or use the opposite-pane action.
-Writable files get a verified backup by default. Select a partition if asked.
-Image Actions also lets you open read-only or explicitly skip the additional
-backup on a disposable copy. This preference applies to the selected image
-for the current session only. Reopening a mounted image reuses its partition.
-Eject before switching partitions, changing access or starting the emulator.
+Choose **Read-only** in Image Actions to browse without modifying the image.
+Writable mounts are opened with LibPFS3's `--no-backup` option; this disables
+the helper's optional full-image backup only. It does not disable transaction
+journals, normal operation undo, or metadata backup behavior.
 
-Backups are stored under $XDG_DATA_HOME/dopen/hdf-backups (normally
-~/.local/share/dopen/hdf-backups). Large backups compare all bytes and may
-take time. A cancelled backup may leave an incomplete .partial file; never
-treat it as a verified backup. Use a fresh filename when restoring a standalone
-backup. If an interrupted write leaves an undo journal, preserve both the
-original image and journal. With every mount and emulator closed, use
-`pfs3rw recover IMAGE` from LibPFS3 on the original image in place. The
-journal is inode-bound, so a copied image cannot use the original journal.
+The standalone `dopen-pfs3fs` helper still supports its explicit backup option
+for callers that want a full HDF backup. Such backups can be large and may take
+time. If an interrupted write leaves an undo journal, preserve both the image
+and its `.pfs3-undo` file and recover the original image in place with the
+matching LibPFS3 `pfs3rw recover` command before opening it again.
 
-DOpen ships its own dopen-pfs3fs built from das-portal/LibPFS3 commit
-63a92143eaa5d937f0b8a7197bfcff18ed2d1246. AmiDisk is optional. For a volume
-already mounted by AmiDisk, navigate to its Linux mount directory. Eject
-using the program that mounted it. The helper supports individual files up
-to 2 GiB minus one byte. Indexed or large-file mode volumes require read-only.
+Use disposable images while testing this development build. Never mount the
+same image writable in DOpen and an emulator at the same time.
+
+DOpen embeds the exact LibPFS3 production sources from commit
+`013535b74a48656fb3b0a0277fd95b6938e922ed` (0.19.0-dev1). Indexed PFS3 is experimental;
+Linux mutations repack the touched directory so the native Amiga handler can
+rebuild its index. Linux itself does not currently accelerate B-tree searches.

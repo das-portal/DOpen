@@ -1,5 +1,18 @@
 # Directory Open changelog
 
+## 1.0.2~dev4 — Journal-backed writable mounts
+
+- Bundle the 0.19.0-dev1 LibPFS3 helper integration.
+- Remove automatic full-HDF backups from writable DOpen mounts. Writable mounts
+  explicitly use `--no-backup` and retain LibPFS3 transaction journals.
+- Remove the redundant per-image backup preference and Image Actions checkbox.
+  Read-only mounting, mount identity checks, and pending-mount cancellation
+  remain available.
+- Keep normal operation undo, metadata backups, and the helper's explicit
+  standalone full-backup option.
+- Verify writable mounts against the upstream CLASSIC, LARGE_FILE, INDEXED,
+  and INDEXED_LARGE_FILE HDF profiles in Linux CI.
+
 ## 1.0.2~dev3 — LibPFS3 integration and audit
 
 - Bundle LibPFS3 0.17.0-dev3 and its FUSE helper, including strict path parsing,

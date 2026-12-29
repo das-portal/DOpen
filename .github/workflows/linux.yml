@@ -22,14 +22,14 @@ jobs:
             apt-get install -y --no-install-recommends build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config fuse3 python3 xvfb xauth dbus-x11
             bash package-deb.sh
             dpkg -i dist/*.deb
-            dopen-pfs3fs --version | grep 0.17.0-dev3
+            dopen-pfs3fs --version | grep 0.19.0-dev1
             python3 -m py_compile /usr/bin/dopen-icon-helper
             timeout 6 xvfb-run -a dbus-run-session dopen || test $? = 124
             cd dist && sha256sum *.deb > SHA256SUMS
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: dopen-1.0.2-dev3-${{ matrix.target }}
+          name: dopen-1.0.2-dev4-${{ matrix.target }}
           path: dist/
   mounted:
     runs-on: ubuntu-24.04
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: das-portal/LibPFS3
-          ref: 63a92143eaa5d937f0b8a7197bfcff18ed2d1246
+          ref: 013535b74a48656fb3b0a0277fd95b6938e922ed
           path: upstream
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libfuse3-dev fuse3 meson xvfb xauth
@@ -50,12 +50,23 @@ jobs:
           cc -std=c11 -Wno-deprecated-declarations -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
           cc -std=c11 -Wno-deprecated-declarations -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
           timeout 60 xvfb-run -a dbus-run-session build/operations-regression
-          export XDG_DATA_HOME="$(mktemp -d)"
+          test "$(git -C upstream rev-parse HEAD)" = 013535b74a48656fb3b0a0277fd95b6938e922ed
+          for f in pfs3.c pfs3_write.c pfs3_transaction.c pfs3.h pfs3_internal.h; do cmp "vendor/libpfs3/$f" "upstream/src/$f"; done
+          cmp src/pfs3fs.c upstream/src/fusepfs3.c
           export XDG_CONFIG_HOME="$(mktemp -d)"
-          python3 -c 'import upstream.gui.hdf as h; h.create("test.hdf",[("Work",64,False)])'
-          cp test.hdf original.hdf
-          timeout 90 xvfb-run -a dbus-run-session build/integration "$PWD/test.hdf"
-          cmp original.hdf "$XDG_DATA_HOME"/dopen/hdf-backups/*.bak
-          test "$(upstream/pfs3rw cat test.hdf /DOpenTest)" = original
-          bash test-writable-mount-low-stack.sh test.hdf 1
+          for profile in CLASSIC LARGE_FILE INDEXED INDEXED_LARGE_FILE; do
+            export XDG_DATA_HOME="$(mktemp -d)"
+            image="profile-${profile}.hdf"
+            python3 -c "import upstream.gui.hdf as h; h.create('$image', [('Work',64,False)], profile=h.$profile)"
+            timeout 90 xvfb-run -a dbus-run-session build/integration "$PWD/$image"
+            test "$(upstream/pfs3rw cat "$image" /DOpenTest)" = original
+            test -f "$image.pfs3-undo"
+            test ! -s "$image.pfs3-undo"
+            upstream/pfs3tool verify "$image" --partition 1
+            upstream/extras/pfs3check-0.15.0/build/pfs3check --partition 1 "$image"
+            test -z "$(find "$XDG_DATA_HOME" -type f -name '*.bak' -print -quit)"
+            test ! -d "$XDG_DATA_HOME/dopen/hdf-backups"
+          done
+          bash test-writable-mount-low-stack.sh profile-CLASSIC.hdf 1
           python3 upstream/tests/mounted_regression.py
+          python3 upstream/tests/indexed_mounted.py
