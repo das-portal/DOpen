@@ -1,110 +1,72 @@
-# Directory Open 1.0.1
+# Directory Open (DOpen)
 
-Directory Open (DOpen) is a compact GTK4 dual-pane file manager for Linux. Its
-source/destination workflow is inspired by Directory Opus 4, while the program
-remains a native Linux application. It also understands Amiga-oriented files,
-metadata and named locations without requiring Linux users to adopt an Amiga
-workflow.
+> **Branch note:** This is the default-branch landing page for the current beta on [`dev/1.0.2-indexed-pfs3`](https://github.com/das-portal/DOpen/tree/dev/1.0.2-indexed-pfs3). The code on `main` is still the earlier 1.0.1 snapshot. Use the beta downloads or explicit branch checkout below; the beta features and instructions do not apply to a plain main checkout. [Original 1.0.1 README](https://github.com/das-portal/DOpen/blob/ce70243179ba7c2d6fa46addd41e04e14c7dc1a7/README.md).
 
-This is a source test build for 64-bit Raspberry Pi OS Trixie and compatible
-Debian 13 arm64/x86-64 systems.
+**An Amiga-inspired dual-pane file manager for Linux.**
 
-## 1.0.1 highlights
+DOpen is a compact native GTK4 application inspired by Directory Opus 4. Use two independent file listers for ordinary Linux file management, and also browse Amiga hard-drive images, handle Workbench icons and metadata, and work with archives and cloud storage.
 
-- Added native FUSE3 mounting for PFS3 HDFs using the qualified libPFS3 0.14.0
-  reader/writer.
-- Double-clicking browses a PFS3 image read-only in the active lister;
-  right-clicking opens it in the opposite lister.
-- Added a central **Image Actions** requester for RDB partition choice,
-  read-only/writable mode and target lister.
-- Writable mounts require a complete synced, byte-for-byte verified backup
-  before the mount is exposed.
-- Added temporary PFS3 drives with one-click safe eject.
-- Added normal full-volume handling, exclusive cooperative image locking,
-  comments/protection xattrs and clean application-shutdown unmounting.
+This project was developed for personal use, including preparing and managing Amiga files from Linux. It is shared as a foundation for anyone who wants to fork, adapt or continue development. Contributions and independent testing are welcome; there is no commitment to ongoing maintenance, feature requests or support.
 
-See `PFS3-MOUNTING.md` and `TESTING-1.0.0.md`.
+> **Current beta: 1.0.2-dev4.** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.19.0-dev1, including experimental indexed and large-file profiles. It is ready for controlled beta testing, not certified as a stable release.
 
-## 0.6.1 archive highlights
+[Download beta packages and see test results](https://github.com/das-portal/DOpen/actions/runs/52580839936) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/PFS3-MOUNTING.md) · [Custom button cookbook](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/CUSTOM-BUTTON-MACROS.txt) · [Changelog](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/CHANGELOG.md)
 
-- Double-clicking a supported archive now opens it as a read-only view in the
-  active lister instead of launching the Linux default archive application.
-- Right-clicking the same archive opens it in the opposite lister.
-- ZIP, 7Z, RAR, LHA/LZH and TAR-family containers use the available 7-Zip,
-  libarchive, unzip, tar or LHA backend. This interim view extracts to a private
-  temporary directory; indexed on-demand browsing remains planned for 0.7.x.
-- Renamed the toolbar button from **Archive** to **Archive Actions**.
-- Archive Actions remains useful while browsing an archive: Extract, Test and
-  Archive Information operate on the original backing archive.
-- Removed the duplicate Copy entries from the Ctrl bank. Move now changes to
-  Open Opposite and Duplicate changes to Link.
-- Preserved the 0.6.0 New Dir repair, central archive requesters, Ctrl bank and
-  the 0.5.1 buffered filename navigation.
+## Installation
 
-Generic ISO/IMG and ADF mounting remain separate future work. The 1.0.1 image
-scope is qualified PFS3 HDF/raw-partition mounting.
+### Recommended: install the matching DEB
 
-## Existing core features
+Choose the artifact for your system from the Actions run above. GitHub sign-in may be required and artifacts may expire. Extract the archive and open a terminal in the directory containing its DEB and SHA256SUMS.
 
-- Two independent listers with an active source and opposite destination.
-- Copy, Move, Rename, Trash, Duplicate, Link, New File and New Dir.
-- Three-level session Undo for supported built-in operations.
-- Replace, Keep Both, Skip and Cancel conflict handling.
-- Drag-and-drop Move for local-to-local and Copy whenever Cloud is involved.
-- Independent Back, Up and Sort controls per lister.
-- Recursive filename search, checksums and binary comparison.
-- LHA/ZIP/7Z/TAR tools and read-only archive-as-drawer browsing.
-- Visible Workbench `.info` files, icon previews and ToolTypes editing.
-- Transparent `.uaem` metadata companions during supported copy/move/delete
-  operations.
-- Configurable Amiga-style assigns such as `Work:` and general Linux named
-  locations such as `Projects:` or `Root:`.
-- Image thumbnails and sixteen editable custom buttons.
-- Cloud drives through rclone and FUSE.
+| System | Architecture | Artifact |
+|---|---|---|
+| Ubuntu 24.04 / elementary OS 8 | x86-64 | `dopen-1.0.2-dev4-elementary-x64` |
+| Debian 13 | x86-64 | `dopen-1.0.2-dev4-debian13-amd64` |
+| Debian 13 / compatible 64-bit Raspberry Pi OS Trixie | ARM64 | `dopen-1.0.2-dev4-debian13-arm64` |
 
-## Install dependencies
-
-Run the supplied installer once:
-
-```bash
-chmod +x install-dependencies.sh
-./install-dependencies.sh
+```sh
+sha256sum -c SHA256SUMS
+sudo apt install ./dopen_*.deb
+dopen-pfs3fs --version
+dopen
 ```
 
-The script installs the GTK4 build requirements and optional tools used by the
-standard button bank. It deliberately installs rclone from the official rclone
-installer rather than Debian's older `rclone` package. The old distro build was
-able to list OneDrive but returned `Unauthenticated`/`Input/output error` when
-reading file contents.
+Install only the matching package and only if its checksum passes. The helper should identify LibPFS3 0.19.0-dev1. DOpen includes its own FUSE helper; a separate LibPFS3 package is not required for mounting. Install AmiDisk Toolbox separately if you want to **create** new HDFs or use its independent verifier and recovery commands.
 
-Your rclone account configuration remains in:
+### Build from source
 
-```text
-~/.config/rclone/rclone.conf
-```
-
-The dependency installer does not remove that file.
-
-## Build and run
-
-```bash
-rm -rf build
+```sh
+git clone --branch dev/1.0.2-indexed-pfs3 https://github.com/das-portal/DOpen.git
+cd DOpen
+sudo apt install git build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 fuse3
 ./build.sh
 ./build/dopen
 ```
 
-This ZIP is a source test build. It does not replace an installed DEB until a
-new package is made from tested source.
+To build a local DEB, run `bash package-deb.sh` from the repository root. Packages are placed in `dist/`; install separately with `sudo apt install ./dist/dopen_*.deb` after testing (select the one matching package).
 
-## DOpen interaction model
+Optional features use other tools. For example, install `rsync` for Sync Preview, available LHA/ZIP/7-Zip/libarchive command-line tools for archive operations, and `ffmpeg`, `zenity` or `libnotify-bin` for relevant custom buttons. Package names vary by distribution. Cloud requires a current official rclone and FUSE. Review `install-dependencies.sh` before running it: it installs optional packages, removes an older distro rclone if present, and runs the official rclone installation script with sudo. It is not required for a minimal DOpen build and does not remove your rclone configuration.
 
-- Double-click opens a directory or supported container in the active lister.
-- Right-click opens a navigable item in the opposite lister.
-- Toolbar buttons perform file operations.
-- Hold Ctrl to reveal the related alternate button bank.
+## Everyday use
 
-Normal files still open with their default application. Right-click currently
-has no special action for an ordinary non-container file.
+1. Open one folder in the left lister and another in the right. Click a lister to make it the active **source**; the opposite lister is the destination.
+2. Select one or more files or drawers. Click **Copy** or use Ctrl+C to copy across. **Move** (Ctrl+M) transfers the selection instead. DOpen asks how to handle conflicts: Replace, Keep Both, Skip or Cancel.
+3. Double-click a folder or supported archive to open it in the active lister. Right-click a navigable item or Ctrl+Enter to open it opposite. Normal files open with their associated application.
+4. Use each lister's address bar, Back, Up and Sort controls independently. Hold Ctrl to reveal the related alternate toolbar bank. Ctrl+Tab swaps the lister locations.
+5. Supported built-in operations have three levels of session Undo. This is not a permanent backup, and it does not cover every cloud, archive, custom command or external application action. Drag-and-drop moves local-to-local and copies when Cloud is involved.
+
+DOpen supports Copy, Move, Rename, Trash, Duplicate, Link, New File and New Dir; selection tools, recursive filename search, checksums, binary comparison and image thumbnails. Workbench `.info` files are visible, with icon previews and ToolTypes editing; `.uaem` metadata companions are handled transparently during supported file operations.
+
+## Working with Amiga HDFs
+
+1. Stop AmiKit/Amiberry and all other users of the image, even for read-only browsing. Make a verified independent backup first or work on a disposable copy.
+2. Select the HDF. Open **Image Actions** to choose its RDB partition, **Read-only** or **Read & write**, and the target lister. On a writable single-partition HDF, ordinary double-click browsing can mount writable automatically; use Image Actions for deliberate read-only access.
+3. Browse the mounted drive just like a folder. Select files in the other lister and copy them across, including any required Amiga companions. For a new HDF, create it first in AmiDisk Toolbox.
+4. Close any programs accessing the volume and eject its temporary drive in DOpen before changing access/partition or starting the emulator. Do not delete the active mount directory. If browsing a mount owned by AmiDisk or another tool, navigate to its Linux mount folder and unmount using the tool that owns it.
+
+DOpen dev4 embeds the exact beta-tested [LibPFS3 0.19.0-dev1 commit](https://github.com/das-portal/LibPFS3/commit/013535b74a48656fb3b0a0277fd95b6938e922ed) and supports Classic PFS1, Large-file PFS2, Indexed PFS3, and Indexed PFS3 + large files. Native indexing is experimental; modified directories are repacked for the compatible native handler to reindex, not accelerated by a Linux B-tree.
+
+**No automatic full HDF backups** are made by this build. Writable mounts retain the transaction recovery journal (`.pfs3-undo` beside the image); DOpen's normal Undo and metadata backups remain separate. A nonempty journal means recovery may be required. Do not remove it, rename/move the image or start the emulator. Close all image users and use the matching LibPFS3 `pfs3rw recover IMAGE` on the original image in place, then verify every partition with AmiDisk Toolbox or both checkers and compare expected file contents. See [PFS3 mounting](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/PFS3-MOUNTING.md) and the [LibPFS3 user guide](https://github.com/das-portal/LibPFS3/tree/dev/0.19-indexed). Generic ISO/IMG and ADF mounting are not supported.
 
 ## Archive Actions
 
@@ -128,9 +90,7 @@ Extract Archive provides:
 - optional password entry
 - the existing Replace, Keep Both, Skip and Cancel conflict handling
 
-The existing direct archive commands remain internally available for saved
-shortcuts and compatibility, but fresh 0.6.x button layouts use the central
-Archive Actions requester.
+Direct archive commands are also available via keyboard shortcuts.
 
 ## Named locations and assigns
 
@@ -233,7 +193,7 @@ actions only to genuinely empty custom slots.
 %%  Literal percent sign
 ```
 
-External shell commands are outside DOpen's Undo system.
+External shell commands are outside DOpen's Undo system. Use trusted recipes only; preview or confirm destructive operations. See [the custom-button cookbook](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/CUSTOM-BUTTON-MACROS.txt) for examples and [Amiga protection bits](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/PROTECTION_BITS.md) for the metadata reference.
 
 ## Cloud accounts
 
@@ -268,48 +228,44 @@ Use a current official rclone release. When diagnosing Cloud problems, run:
 
 ```bash
 rclone version
-rclone copyto "Remote:path/to/test-file" "$HOME/Downloads/test-file" -vv
+rclone copyto "Remote:path/to/test-file" "$HOME/Downloads/dopen-test-copy" -vv
 ```
 
 ## Keyboard shortcuts
 
-```text
-Ctrl+C              Copy to opposite lister
-Ctrl+M              Move to opposite lister
-Ctrl+Z              Undo
-F2                  Rename
-Delete              Trash selected items
-Ctrl+Shift+D        Duplicate
-Ctrl+Shift+N        New Dir
-Ctrl+N              New File
-Ctrl+L              Create symbolic link
-Hold Ctrl           Reveal alternate button bank
+These are the implemented lister shortcuts in this build. When editing text, normal text-entry behavior may take priority.
 
-Enter               Open selected item
-Ctrl+Enter          Open selected directory in opposite lister
-Right-click dir     Open in opposite lister
-Alt+Up              Go up
-Alt+Left/Right      Focus left/right lister
-Ctrl+Tab            Swap lister locations
-Ctrl+G              Focus active address bar
-
-Ctrl+A              Select All
-Ctrl+Shift+A        Select None
-Ctrl+I              Invert Selection
-Ctrl+H              Toggle hidden files
-
-Ctrl+Shift+S        Sync Preview
-Ctrl+Shift+C        Compare selected files
-Ctrl+K              Checksum
-Ctrl+F              Search
-
-F3                  Protect
-Alt+T               ToolTypes
-F4                  Edit
-Ctrl+Shift+O        Open With
-Ctrl+E              Execute
-Ctrl+T              Open terminal
-```
+| Shortcut | Action |
+|---|---|
+| Ctrl+C / Ctrl+M | Copy / Move selection to opposite lister |
+| Ctrl+Z | Undo supported built-in operation |
+| F2 | Rename |
+| Delete or Ctrl+D | Delete (local Trash where supported; confirmation for non-trashable items) |
+| Ctrl+Shift+D | Duplicate |
+| Ctrl+Shift+N / Ctrl+N | New Dir / New File |
+| Ctrl+L | Create symbolic link |
+| Hold Ctrl | Reveal alternate toolbar bank |
+| Enter / Ctrl+Enter | Open selected item / open selected directory opposite |
+| Alt+Up | Go up |
+| Alt+Left / Alt+Right | Focus left / right lister |
+| Ctrl+Tab | Swap the lister locations |
+| Ctrl+G | Focus active address bar |
+| Ctrl+A / Ctrl+Shift+A | Select all / select none |
+| Ctrl+I | Invert selection |
+| Ctrl+H | Toggle hidden files |
+| Ctrl+Shift+S | Sync Preview |
+| Ctrl+Shift+C | Compare selected files |
+| Ctrl+K | Checksum |
+| Ctrl+F | Search |
+| F3 / Alt+T | Amiga protection / ToolTypes |
+| F4 | Edit |
+| Alt+Enter | Information |
+| Ctrl+Shift+O | Open With |
+| Ctrl+E | Execute |
+| Ctrl+T | Terminal |
+| Ctrl+Shift+E / Alt+Shift+E | Extract here / extract |
+| Ctrl+Shift+L / Ctrl+Shift+Z | Create LHA / ZIP |
+| Ctrl+Shift+T / Ctrl+Shift+I | Test archive / archive information |
 
 ## Configuration and cache paths
 
@@ -325,10 +281,10 @@ Ctrl+T              Open terminal
 ## Current limitations
 
 - Archive browsing currently extracts the complete container into a private
-  temporary read-only view. Indexed/on-demand member access is planned for 0.7.x.
+  temporary read-only view. On-demand archive member access is not implemented.
 - Password-protected archives should be extracted through Archive Actions; the
   direct double-click view does not yet ask for a password.
-- Generic ISO/IMG and ADF mounting are not included in 1.0.1.
+- Generic ISO/IMG and ADF mounting are not included.
 - PFS3 HDF and raw-partition images are supported through `dopen-pfs3fs`.
 - The transfer queue, progress/ETA and direct rclone transfer backend remain
   incomplete.
@@ -341,21 +297,22 @@ Ctrl+T              Open terminal
 - Cloud behaviour varies by provider and requires current rclone plus FUSE.
 - Cloud deletion is outside local Trash and Undo.
 
-## Testing
+## Beta testing and troubleshooting
 
-Follow `TESTING-1.0.0.md`. In particular, test both fresh settings and your
-existing `~/.config/dopen/buttons.ini` so the button migration is verified.
+The tested build is [1.0.2-dev4, commit aaadcb8](https://github.com/das-portal/DOpen/commit/aaadcb89be522ca311f90f2fb13e6b12c17c9bda). [GitHub CI](https://github.com/das-portal/DOpen/actions/runs/52580839936) passed all four jobs: mounted regression tests across all four profiles with independent verification, operations regressions, and Ubuntu x64 / Debian x64 / Debian ARM64 build-and-install smoke tests. This is not proof of compatibility with every existing Amiga image or of all desktop features on every system.
 
-When reporting a problem, include:
+- Test with a disposable folder tree and HDF first. Copy to and from both panes, compare checksums, try conflicts and Undo; close the mount, verify the HDF and check native emulator access.
+- Try fresh and existing settings without deleting your originals. The package preserves an existing custom button layout.
+- If a mount will not start, confirm FUSE is available and the image is not open elsewhere; check permissions and pending journals. Never bypass the journal or mount concurrently.
+- When reporting a problem, include OS/version/architecture, DOpen and `dopen-pfs3fs --version`, exact steps, error messages, and (for Cloud) `rclone version`. For HDF issues include profile and partition index. Use a disposable reproduction, not your personal images or credentials.
 
-- Raspberry Pi model and OS version
-- exact reproduction steps
-- terminal output from `./build/dopen`
-- output of `rclone version` for Cloud issues
-- whether the issue also occurs with a temporarily renamed DOpen configuration
+## For developers / forks
 
-Do not delete an existing configuration during diagnosis; rename it temporarily.
+- `src/main.c`: GTK interface, commands and shortcut bindings; `src/lister.c`: lister behavior; `src/operations.c`: file operations; `src/drives.c` and `src/cloud.c`: named locations and cloud.
+- `src/amiga_bridge.c`: Amiga metadata; `src/pfs3_mount.c`: mount lifecycle; `src/pfs3fs.c` and `vendor/libpfs3/`: bundled production helper and core, kept in sync with the pinned LibPFS3 commit.
+- `tests/integration.c`, `tests/operations_regression.c` and `test-writable-mount-low-stack.sh` cover key GUI operations and mount behavior. Follow [the CI workflow](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/.github/workflows/linux.yml) for repeatable local regression commands. [Audit notes](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/AUDIT-1.0.2.md) and [changelog](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/CHANGELOG.md) record prior development decisions; older test documents apply to their named versions.
+- Fork the repository and develop independently; keep regression tests reproducible and preserve required third-party notices. If updating LibPFS3, pin the exact qualified revision and confirm both the core and the FUSE helper match it; test all four formats and interrupted-write recovery before using valuable images.
 
 ## Licence
 
-Directory Open is released under GPL-3.0-or-later. See `COPYING`.
+DOpen is distributed under GPL-3.0-or-later; see [COPYING](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/COPYING). The bundled LibPFS3 code carries the original PFS3 licence and attribution in [vendor/libpfs3](https://github.com/das-portal/DOpen/blob/dev/1.0.2-indexed-pfs3/vendor/libpfs3/NOTICE). This product includes software developed by Michiel Pelt. Retain the applicable notices in forks and releases.
