@@ -45,7 +45,7 @@ typedef struct {
     guint reconcile_timer,view_restore_tick;
     unsigned reconcile_ticks;
     gboolean dirty,cached;
-    char *destination,*image_path,*source,*kind,*prefs_path;
+    char *destination,*image_path,*partition_key,*partition_label,*source,*kind,*prefs_path;
     HdfSession *hdf;
     gboolean alternatives_view;
     Preferences prefs;
@@ -69,7 +69,7 @@ typedef struct {
     char version[32];
     gboolean scanned,preferred,cached,alternative,pinned,favorite;
 } Row;
-typedef struct { App *app; char *path,*kind; gboolean scan,remote,transfer,copy,cleanup,quick,restore,automatic,single,verify,replace,optimise,repair,drive,drive_existing,drive_hardware,hdf_open,hdf_close,hdf_create; HdfSession *opened; unsigned drive_mib; char *drive_volume; size_t old_index,new_index; Catalogue result; PathPlan plan; GArray *indices; unsigned created,skipped,failed; char first_error[2048]; } Work;
+typedef struct { App *app; char *path,*kind; gboolean scan,remote,transfer,copy,cleanup,quick,restore,automatic,single,verify,replace,optimise,repair,drive,drive_existing,drive_hardware,hdf_open,hdf_close,hdf_create; HdfSession *opened; unsigned drive_mib; char *drive_volume,*partition,*partition_label; size_t old_index,new_index; Catalogue result; PathPlan plan; GArray *indices; unsigned created,skipped,failed; char first_error[2048]; } Work;
 #ifdef DOPEN_COMPONENT
 #define DRIVE_SCRIPT "/usr/lib/dopen/collection/drive.py"
 #else
@@ -83,8 +83,9 @@ static void start_hdf_close(App *);
 static void watch_folder(App *);
 static void remember_folder(App *,const char *);
 static void destination_label(App *);
-static void start_hdf(App *,const char *,gboolean,unsigned);
+static void start_hdf(App *,const char *,gboolean,unsigned,const char *,const char *);
 static const char *collection_path(App *a){return a->image_path?a->image_path:a->destination;}
+static const char *collection_key(App *a){return a->partition_key?a->partition_key:collection_path(a);}
 /* Profiles are no longer a user setting. Ranking favours complete releases;
  * explicit exclusions and pins determine compatibility and collection scope. */
 static void neutral_preferences(App *a){a->prefs.hardware=(BestOptions){BEST_EXPANDED,2048,2097152};}
@@ -502,7 +503,7 @@ static gint compare(gconstpointer aa,gconstpointer bb,gpointer data) {
     default:return g_ascii_strcasecmp(a->record.name,b->record.name);
     }
 }
-static void work_free(gpointer data){Work *w=data;core_clear(&w->result);layout_clear(&w->plan);if(w->indices)g_array_unref(w->indices);g_free(w->path);g_free(w->kind);g_free(w->drive_volume);hdf_session_free(w->opened);g_free(w);}
+static void work_free(gpointer data){Work *w=data;core_clear(&w->result);layout_clear(&w->plan);if(w->indices)g_array_unref(w->indices);g_free(w->path);g_free(w->kind);g_free(w->drive_volume);g_free(w->partition);g_free(w->partition_label);hdf_session_free(w->opened);g_free(w);}
 static bool is_cancelled(void *d){Work *w=d;return g_cancellable_is_cancelled(w->app->cancellable);}
 static void on_progress(size_t n,void *d){Work *w=d;g_atomic_int_set(&w->app->progress_count,(gint)n);}
 static const char *repair_path(const Catalogue *c,size_t i,const char *root){
@@ -533,8 +534,8 @@ static void drive_worker(Work *w,GCancellable *cancel){
         char *dir=g_path_get_dirname(exe);g_free(script);script=g_build_filename(dir,"tools","drive.py",NULL);g_free(dir);g_free(exe);
     }
     mib=g_strdup_printf("%u",w->drive_mib);
-    const char *args[13]={"/usr/bin/python3",script,w->path,manifest,"--volume",w->drive_volume,"--mib",mib,NULL};
-    unsigned pos=8;if(w->drive_existing)args[pos++]="--existing";if(w->drive_hardware)args[pos++]="--hardware";
+    const char *args[15]={"/usr/bin/python3",script,w->path,manifest,"--volume",w->drive_volume,"--mib",mib,NULL};
+    unsigned pos=8;if(w->drive_existing)args[pos++]="--existing";if(w->drive_hardware)args[pos++]="--hardware";if(w->partition){args[pos++]="--partition";args[pos++]=w->partition;}args[pos]=NULL;
     if(g_cancellable_is_cancelled(cancel))goto done;
     proc=g_subprocess_newv(args,G_SUBPROCESS_FLAGS_STDOUT_PIPE|G_SUBPROCESS_FLAGS_STDERR_MERGE,&err);if(!proc)goto done;
     hook=g_cancellable_connect(cancel,G_CALLBACK(drive_cancel),proc,NULL);
@@ -580,7 +581,7 @@ static void worker(GTask *task,gpointer source,gpointer data,GCancellable *cance
     int rc;char error[256]="";
     if(w->hdf_open){
         GError *e=NULL;char *script=drive_script();
-        if(script)w->opened=hdf_session_open(script,w->path,w->hdf_create,w->drive_mib,cancel,&e);
+        if(script)w->opened=hdf_session_open(script,w->path,w->partition,w->hdf_create,w->drive_mib,cancel,&e);
         g_free(script);if(w->opened)g_task_return_boolean(task,TRUE);
         else if(e)g_task_return_error(task,e);
         else g_task_return_new_error(task,G_IO_ERROR,G_IO_ERROR_FAILED,"Cannot find the HDF helper");
@@ -650,7 +651,7 @@ static void worker(GTask *task,gpointer source,gpointer data,GCancellable *cance
         }
         g_task_return_boolean(task,TRUE);return;
     }
-    if(w->restore){rc=w->app->hdf?state_load_hdf(&w->result,w->app->image_path,w->path,&job):state_load(&w->result,w->path,&job);}
+    if(w->restore){rc=w->app->hdf?state_load_hdf(&w->result,collection_key(w->app),w->path,&job):state_load(&w->result,w->path,&job);}
     else if(w->remote){
         const char *urls[CATEGORY_COUNT];for(unsigned i=0;i<CATEGORY_COUNT;i++)urls[i]=w->app->prefs.dat[i];
         RemoteLogin login={w->app->username,w->app->password};
@@ -665,7 +666,7 @@ static void worker(GTask *task,gpointer source,gpointer data,GCancellable *cance
     if(rc<0&&w->restore&&!w->app->catalogue.len&&w->path){core_clear(&w->result);rc=state_load(&w->result,NULL,&job);}
     if(rc==0&&!w->restore&&!is_cancelled(w)&&!g_getenv("WHDGET_GUI_TEST")){
         if(!w->scan){Catalogue metadata={0};if(core_clone(&metadata,&w->result)==0){core_forget_inventory(&metadata);state_save(&metadata,NULL);core_clear(&metadata);}}
-        if(collection_path(w->app)&&state_save(&w->result,collection_path(w->app))<0)g_strlcpy(w->first_error,"Could not save the collection cache",sizeof w->first_error);
+        if(collection_path(w->app)&&state_save(&w->result,collection_key(w->app))<0)g_strlcpy(w->first_error,"Could not save the collection cache",sizeof w->first_error);
     }
     if(rc<0)g_task_return_new_error(task,G_IO_ERROR,G_IO_ERROR_FAILED,"%s",*error?error:core_error());
     else g_task_return_boolean(task,TRUE);
@@ -684,11 +685,13 @@ static void finished(GObject *source,GAsyncResult *res,gpointer data) {
     gboolean reconcile=FALSE;
     if(w->hdf_open||w->hdf_close){
         if(w->hdf_open&&ok&&!cancelled&&w->opened){
-            if(!g_getenv("WHDGET_GUI_TEST"))state_save_choices(collection_path(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
+            if(!g_getenv("WHDGET_GUI_TEST"))state_save_choices(collection_key(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
             g_free(a->destination);g_free(a->image_path);a->hdf=w->opened;w->opened=NULL;
             a->destination=g_strdup(a->hdf->mount);a->image_path=g_strdup(a->hdf->image);
+            g_free(a->partition_key);a->partition_key=g_strcmp0(a->hdf->partition,"1")==0?NULL:g_strdup_printf("%s\npartition=%s",a->image_path,a->hdf->partition);
+            g_free(a->partition_label);a->partition_label=g_strdup(w->partition_label?w->partition_label:"Partition 1");
             core_forget_inventory(&a->catalogue);a->scanned=a->cached=FALSE;
-            state_load_choices(a->image_path,&a->prefs.hardware,a->pins,a->favorites,a->ignored);neutral_preferences(a);
+            state_load_choices(collection_key(a),&a->prefs.hardware,a->pins,a->favorites,a->ignored);neutral_preferences(a);
             remember_folder(a,a->image_path);destination_label(a);watch_folder(a);rebuild(a);save_settings(a);
             gtk_label_set_text(GTK_LABEL(a->status),"HDF open — check or download your collection");
         }else if(w->hdf_close){
@@ -783,7 +786,7 @@ static void save_settings(App *a) {
     a->prefs.filters=a->excluded;a->prefs.status=gtk_drop_down_get_selected(GTK_DROP_DOWN(a->status_filter));
     a->prefs.category=gtk_drop_down_get_selected(GTK_DROP_DOWN(a->category));
     a->prefs.layout.mode=gtk_drop_down_get_selected(GTK_DROP_DOWN(a->layout));
-    state_save_choices(collection_path(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
+    state_save_choices(collection_key(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
     GError *error=NULL;if(!prefs_save(&a->prefs,a->prefs_path,&error)){g_warning("Preferences: %s",error->message);g_clear_error(&error);}
 }
 static void show_native(App *a,GtkFileChooserNative *d,GCallback response){
@@ -835,10 +838,10 @@ static void start_hdf_task(App *a,Work *w,const char *status,gboolean cancellabl
     gtk_label_set_text(GTK_LABEL(a->status),status);a->timer=g_timeout_add(100,tick,a);
     GTask *t=g_task_new(NULL,a->cancellable,finished,a);if(w->hdf_close)g_task_set_check_cancellable(t,FALSE);g_task_set_task_data(t,w,work_free);g_task_run_in_thread(t,worker);g_object_unref(t);
 }
-static void start_hdf(App *a,const char *path,gboolean create,unsigned mib){
+static void start_hdf(App *a,const char *path,gboolean create,unsigned mib,const char *part,const char *part_label){
     if(a->busy||a->hdf)return;
     if(access("/dev/fuse",R_OK|W_OK)!=0){message(a,GTK_MESSAGE_ERROR,"HDF support unavailable","Linux FUSE is unavailable. No image was changed.");return;}
-    Work *w=g_new0(Work,1);w->app=a;w->hdf_open=TRUE;w->hdf_create=create;w->path=g_strdup(path);w->drive_mib=mib;
+    Work *w=g_new0(Work,1);w->app=a;w->hdf_open=TRUE;w->hdf_create=create;w->path=g_strdup(path);w->drive_mib=mib;w->partition=g_strdup(part);w->partition_label=g_strdup(part_label);
     start_hdf_task(a,w,create?"Creating sparse Amiga drive…":"Opening Amiga drive…",TRUE);
 }
 static void start_hdf_close(App *a){
@@ -851,7 +854,7 @@ static void start_hdf_close(App *a){
 static void close_hdf(GtkButton *b,App *a){(void)b;start_hdf_close(a);}
 static void destination_label(App *a){
     const char *path=collection_path(a);
-    char *label=a->image_path?g_strdup_printf("%s%s",a->image_path,a->hdf?" · HDF open":" · HDF closed"):g_strdup(path?path:"Choose a folder or HDF");
+    char *label=a->image_path?g_strdup_printf("%s%s%s%s",a->image_path,a->partition_label?" · ":"",a->partition_label?a->partition_label:"",a->hdf?" · HDF open":" · HDF closed"):g_strdup(path?path:"Choose a folder or HDF");
     gtk_label_set_text(GTK_LABEL(a->dest_label),label);gtk_widget_set_tooltip_text(a->dest_label,label);g_free(label);
     if(a->close_hdf_button)gtk_widget_set_visible(a->close_hdf_button,a->hdf!=NULL);
 }
@@ -877,8 +880,8 @@ static void switch_folder(App *a,const char *folder){
     }
     if(a->busy||a->hdf||!folder||folder[0]!='/'||!strcmp(folder,"/"))return;
     if(a->destination&&!strcmp(a->destination,folder))return;
-    if(!g_getenv("WHDGET_GUI_TEST"))state_save_choices(collection_path(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
-    g_clear_pointer(&a->image_path,g_free);g_free(a->destination);a->destination=g_strdup(folder);a->scanned=a->cached=FALSE;
+    if(!g_getenv("WHDGET_GUI_TEST"))state_save_choices(collection_key(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
+    g_clear_pointer(&a->image_path,g_free);g_clear_pointer(&a->partition_key,g_free);g_clear_pointer(&a->partition_label,g_free);g_free(a->destination);a->destination=g_strdup(folder);a->scanned=a->cached=FALSE;
     core_forget_inventory(&a->catalogue);
     state_load_choices(folder,&a->prefs.hardware,a->pins,a->favorites,a->ignored);neutral_preferences(a);remember_folder(a,folder);
     destination_label(a);rebuild(a);save_settings(a);watch_folder(a);
@@ -892,13 +895,64 @@ static void select_hdf(App *a,gboolean create){
     else {GtkFileFilter *f=gtk_file_filter_new();gtk_file_filter_set_name(f,"Amiga hard drive images");gtk_file_filter_add_pattern(f,"*.[hH][dD][fF]");gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(d),f);g_object_unref(f);}
     g_object_set_data(G_OBJECT(d),"new-hdf",GINT_TO_POINTER(create));show_native(a,d,G_CALLBACK(hdf_path_response));
 }
+/* Inspect before opening and make the selected device/volume explicit.
+ * No default choice for multi-partition images. The backend revalidates on open. */
+static GtkWidget *partition_options(App *a,const char *path,const char *preferred){
+    g_autofree char *script=drive_script(),*out=NULL,*err=NULL;
+    g_autoptr(GError) error=NULL;
+    if(!script)return NULL;
+    g_autoptr(GSubprocess) p=g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE|G_SUBPROCESS_FLAGS_STDERR_PIPE,&error,
+        "/usr/bin/python3",script,path,"--list-partitions",NULL);
+    if(!p||!g_subprocess_communicate_utf8(p,NULL,NULL,&out,&err,&error)||!g_subprocess_get_successful(p)){
+        message(a,GTK_MESSAGE_ERROR,"Cannot inspect Amiga drive",
+            error?error->message:(err&&*err?err:"Eject the drive in Files or close it in Games & demos, then try again."));
+        return NULL;
+    }
+    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);
+    GtkCheckButton *first=NULL;unsigned count=0;
+    g_auto(GStrv) lines=g_strsplit(out,"\n",-1);
+    for(unsigned i=0;lines[i]&&*lines[i];i++){
+        char *tab=strchr(lines[i],'\t');if(!tab)continue;*tab='\0';
+        GtkWidget *b=gtk_check_button_new_with_label(tab+1);
+        if(first)gtk_check_button_set_group(GTK_CHECK_BUTTON(b),first);else first=GTK_CHECK_BUTTON(b);
+        g_object_set_data_full(G_OBJECT(b),"partition",g_strdup(lines[i]),g_free);
+        gtk_box_append(GTK_BOX(box),b);count++;
+        if(preferred&&!strcmp(preferred,lines[i]))gtk_check_button_set_active(GTK_CHECK_BUTTON(b),TRUE);
+    }
+    if(!count){g_object_ref_sink(box);g_object_unref(box);message(a,GTK_MESSAGE_ERROR,"No supported PFS volume","Choose a supported Amiga HDF.");return NULL;}
+    if(count==1)gtk_check_button_set_active(first,TRUE);
+    return box;
+}
+static GtkCheckButton *selected_partition(GtkWidget *box){
+    if(!box)return NULL;
+    for(GtkWidget *b=gtk_widget_get_first_child(box);b;b=gtk_widget_get_next_sibling(b))
+        if(gtk_check_button_get_active(GTK_CHECK_BUTTON(b)))return GTK_CHECK_BUTTON(b);
+    return NULL;
+}
+static void set_capacity(GtkButton *button,GtkSpinButton *spin){
+    gtk_spin_button_set_value(spin,GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button),"capacity-mib")));
+}
+static GtkWidget *capacity_presets(GtkSpinButton *spin){
+    GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+    for(unsigned gib=4;gib<=64;gib*=2){
+        g_autofree char *title=g_strdup_printf("%u GiB",gib);
+        GtkWidget *b=gtk_button_new_with_label(title);
+        g_object_set_data(G_OBJECT(b),"capacity-mib",GUINT_TO_POINTER(gib*1024-1));
+        g_signal_connect(b,"clicked",G_CALLBACK(set_capacity),spin);
+        gtk_box_append(GTK_BOX(row),b);
+    }
+    return row;
+}
 static void hdf_confirm(GtkDialog *d,int response,App *a){
     if(response==GTK_RESPONSE_APPLY){
         const char *path=g_object_get_data(G_OBJECT(d),"image-path");
         GtkWidget *spin=g_object_get_data(G_OBJECT(d),"capacity");
         gboolean create=spin!=NULL;
         if(!create&&!gtk_check_button_get_active(g_object_get_data(G_OBJECT(d),"confirm-closed"))){message(a,GTK_MESSAGE_INFO,"Close other users of this image","Close the emulator and other mounts before opening this HDF.");return;}
-        start_hdf(a,path,create,create?(unsigned)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)):0);
+        GtkCheckButton *part=create?NULL:selected_partition(g_object_get_data(G_OBJECT(d),"partitions"));
+        if(!create&&!part){message(a,GTK_MESSAGE_INFO,"Choose a partition","Select the device and volume to use for games and demos.");return;}
+        start_hdf(a,path,create,create?(unsigned)gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spin)):0,
+            create?"1":g_object_get_data(G_OBJECT(part),"partition"),create?"WHDLoad":gtk_check_button_get_label(part));
     }
     gtk_window_destroy(GTK_WINDOW(d));
 }
@@ -915,7 +969,9 @@ static unsigned recommended_mib(App *a){
     unsigned mib=512;while(mib<needed&&mib<32768)mib*=2;
     if(mib<needed)mib=65535;return mib;
 }
-static void confirm_hdf(App *a,const char *path,gboolean create){
+static void confirm_hdf_selected(App *a,const char *path,gboolean create,const char *preferred){
+    GtkWidget *parts=create?NULL:partition_options(a,path,preferred);
+    if(!create&&!parts)return;
     GtkWidget *d=gtk_dialog_new_with_buttons(create?"Create Amiga HDF":"Open Amiga HDF",a->window,GTK_DIALOG_MODAL,"Cancel",GTK_RESPONSE_CANCEL,create?"Create and open":"Open HDF",GTK_RESPONSE_APPLY,NULL);
     GtkWidget *box=gtk_dialog_get_content_area(GTK_DIALOG(d));margins(box,16);gtk_box_set_spacing(GTK_BOX(box),8);
     GtkWidget *name=label(path);gtk_label_set_wrap(GTK_LABEL(name),TRUE);gtk_label_set_wrap_mode(GTK_LABEL(name),PANGO_WRAP_WORD_CHAR);gtk_label_set_max_width_chars(GTK_LABEL(name),65);gtk_box_append(GTK_BOX(box),name);
@@ -926,13 +982,16 @@ static void confirm_hdf(App *a,const char *path,gboolean create){
         GtkWidget *advanced=gtk_expander_new("Advanced: drive capacity");GtkWidget *row=gtk_box_new(GTK_ORIENTATION_VERTICAL,6);
         GtkWidget *limit=label("Virtual partition capacity (MiB). Sparse files grow on the Linux disk up to this limit. Use at most 4095 MiB if your original hardware requires a 4 GiB limit.");
         gtk_label_set_wrap(GTK_LABEL(limit),TRUE);gtk_label_set_max_width_chars(GTK_LABEL(limit),60);gtk_box_append(GTK_BOX(row),limit);
-        GtkWidget *spin=gtk_spin_button_new_with_range(8,65535,1);gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin),recommended_mib(a));gtk_box_append(GTK_BOX(row),spin);gtk_expander_set_child(GTK_EXPANDER(advanced),row);gtk_box_append(GTK_BOX(box),advanced);
+        GtkWidget *spin=gtk_spin_button_new_with_range(8,65535,1);gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin),recommended_mib(a));gtk_box_append(GTK_BOX(row),spin);gtk_box_append(GTK_BOX(row),capacity_presets(GTK_SPIN_BUTTON(spin)));gtk_expander_set_child(GTK_EXPANDER(advanced),row);gtk_box_append(GTK_BOX(box),advanced);
         g_object_set_data(G_OBJECT(d),"capacity",spin);
     }else{
+        gtk_box_append(GTK_BOX(box),label("Choose the partition to use for games and demos"));
+        gtk_box_append(GTK_BOX(box),parts);g_object_set_data(G_OBJECT(d),"partitions",parts);
         GtkWidget *check=gtk_check_button_new_with_label("I have closed other mounts and emulators");gtk_box_append(GTK_BOX(box),check);g_object_set_data(G_OBJECT(d),"confirm-closed",check);
     }
     g_signal_connect(d,"response",G_CALLBACK(hdf_confirm),a);gtk_window_present(GTK_WINDOW(d));
 }
+static void confirm_hdf(App *a,const char *path,gboolean create){confirm_hdf_selected(a,path,create,NULL);}
 static void hdf_path_response(GtkNativeDialog *d,int response,App *a){
     gboolean create=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(d),"new-hdf"));
     if(response==GTK_RESPONSE_ACCEPT&&!a->busy){
@@ -1039,7 +1098,7 @@ static void preview(GtkButton *b,App *a) {
     PathPlan plan={0};if(!make_plan(a,&plan))return;
     Work *work=g_new0(Work,1);work->app=a;work->transfer=TRUE;work->path=g_strdup(a->destination);work->plan=plan;work->optimise=FALSE;work->repair=!optimise&&a->issue==MG_REPAIR;work->indices=g_array_new(FALSE,FALSE,sizeof(size_t));
     gboolean sources=TRUE;
-    GString *s=g_string_new("");g_string_append_printf(s,"Destination: %s\n\n",collection_path(a));
+    GString *s=g_string_new("");g_string_append_printf(s,"Destination: %s%s%s\n\n",collection_path(a),a->partition_label?" · ":"",a->partition_label?a->partition_label:"");
     guint count=0;uint64_t total=0;gboolean overflow=FALSE;
     GListModel *model=optimise?G_LIST_MODEL(a->rows):G_LIST_MODEL(a->sorted);
     for(guint i=0;i<g_list_model_get_n_items(model);i++){
@@ -1127,6 +1186,9 @@ static void drive_preview_response(GtkDialog *d,int response,App *a){
     if(response==GTK_RESPONSE_APPLY){
         Work *w=g_object_get_data(G_OBJECT(d),"transfer");
         if(w->drive_existing){
+            GtkCheckButton *part=selected_partition(g_object_get_data(G_OBJECT(d),"partitions"));
+            if(!part){message(a,GTK_MESSAGE_INFO,"Choose a partition","Select the destination volume explicitly.");return;}
+            g_free(w->partition);w->partition=g_strdup(g_object_get_data(G_OBJECT(part),"partition"));
             GtkCheckButton *confirm=g_object_get_data(G_OBJECT(d),"confirm-backup");
             if(!gtk_check_button_get_active(confirm)){message(a,GTK_MESSAGE_WARNING,"Confirm the backup","Close all emulators and other mounts. Keep a separate backup of the image before modifying it.");return;}
         }else{
@@ -1170,12 +1232,15 @@ static void drive_chooser_response(GtkNativeDialog *d,int response,App *a){
         if(w->indices->len&&!overflow){
             GtkWidget *box=gtk_dialog_get_content_area(GTK_DIALOG(dialog));
             if(existing){
+                GtkWidget *parts=partition_options(a,path,NULL);
+                if(!parts){gtk_window_destroy(GTK_WINDOW(dialog));work_free(w);goto done;}
+                gtk_box_append(GTK_BOX(box),parts);g_object_set_data(G_OBJECT(dialog),"partitions",parts);
                 GtkWidget *check=gtk_check_button_new_with_label("I have a backup and have closed all mounts and emulators using this image.");
                 gtk_box_append(GTK_BOX(box),check);g_object_set_data(G_OBJECT(dialog),"confirm-backup",check);
             }else{
                 GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8);gtk_box_append(GTK_BOX(box),row);
                 GtkWidget *volume=gtk_entry_new();gtk_editable_set_text(GTK_EDITABLE(volume),"WHDLoad");gtk_box_append(GTK_BOX(row),label("Volume name"));gtk_box_append(GTK_BOX(row),volume);g_object_set_data(G_OBJECT(dialog),"drive-volume",volume);
-                GtkWidget *size=gtk_spin_button_new_with_range(8,65535,1);double suggested=(double)total/(1024.0*1024.0)*1.25+64;gtk_spin_button_set_value(GTK_SPIN_BUTTON(size),suggested>65535?65535:suggested);gtk_box_append(GTK_BOX(row),label("Partition MiB (+1 MiB RDB)"));gtk_box_append(GTK_BOX(row),size);g_object_set_data(G_OBJECT(dialog),"drive-size",size);
+                GtkWidget *size=gtk_spin_button_new_with_range(8,65535,1);double suggested=(double)total/(1024.0*1024.0)*1.25+64;gtk_spin_button_set_value(GTK_SPIN_BUTTON(size),suggested>65535?65535:suggested);gtk_box_append(GTK_BOX(row),label("Partition MiB (+1 MiB RDB)"));gtk_box_append(GTK_BOX(row),size);g_object_set_data(G_OBJECT(dialog),"drive-size",size);gtk_box_append(GTK_BOX(box),capacity_presets(GTK_SPIN_BUTTON(size)));
                 GtkWidget *hardware=gtk_check_button_new_with_label("Real Amiga profile (4 GiB maximum; otherwise 64 GiB emulator profile)");
                 gtk_box_append(GTK_BOX(box),hardware);g_object_set_data(G_OBJECT(dialog),"drive-hardware",hardware);g_signal_connect(hardware,"toggled",G_CALLBACK(drive_hardware_changed),size);
                 guint64 *need=g_new(guint64,1);*need=required;g_object_set_data_full(G_OBJECT(dialog),"drive-required",need,g_free);
@@ -1913,7 +1978,7 @@ static gboolean gui_test(gpointer data) {
         g_hash_table_add(a->pins,g_strdup("0:Cleanup_v1.0_1234.lha"));
         g_hash_table_add(a->favorites,g_strdup("0:Cleanup_v2.0_1234.lha"));
         g_hash_table_add(a->ignored,g_strdup("0:unrelated"));
-        g_assert_true(state_save_choices(collection_path(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored));
+        g_assert_true(state_save_choices(collection_key(a),&a->catalogue,&a->prefs.hardware,a->pins,a->favorites,a->ignored));
         g_hash_table_remove_all(a->pins);g_hash_table_remove_all(a->favorites);g_hash_table_remove_all(a->ignored);
         state_load_choices(a->destination,&a->prefs.hardware,a->pins,a->favorites,a->ignored);
         g_assert_true(g_hash_table_contains(a->pins,"0:Cleanup_v1.0_1234.lha"));
@@ -2197,13 +2262,15 @@ static void activate(GtkApplication *application,gpointer data) {
 }
 static void init_app(App *a){
     a->issue_category=-1;prefs_init(&a->prefs);
-    if(!g_getenv("WHDGET_GUI_TEST")){a->prefs_path=g_build_filename(g_get_user_config_dir(),a->embedded?"dopen/whdget":"whdget","settings.ini",NULL);GError *e=NULL;if(!prefs_load(&a->prefs,a->prefs_path,&e)){g_clear_error(&e);a->prefs.sidebar_visible=true;}if(a->prefs.destination_hdf)a->image_path=g_strdup(a->prefs.destination);else a->destination=g_strdup(a->prefs.destination);}
+    if(!g_getenv("WHDGET_GUI_TEST")){a->prefs_path=g_build_filename(g_get_user_config_dir(),a->embedded?"dopen/whdget":"whdget","settings.ini",NULL);GError *e=NULL;g_autofree char *legacy=NULL;
+        if(a->embedded&&!g_file_test(a->prefs_path,G_FILE_TEST_EXISTS)){legacy=g_build_filename(g_get_user_config_dir(),"whdget","settings.ini",NULL);if(!g_file_test(legacy,G_FILE_TEST_IS_REGULAR))g_clear_pointer(&legacy,g_free);}
+        if(!prefs_load(&a->prefs,legacy?legacy:a->prefs_path,&e)){g_clear_error(&e);a->prefs.sidebar_visible=true;}if(a->prefs.destination_hdf)a->image_path=g_strdup(a->prefs.destination);else a->destination=g_strdup(a->prefs.destination);}
     a->curated=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);a->ignored=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);
     if(a->prefs.curated)for(size_t i=0;a->prefs.curated[i];i++)g_hash_table_add(a->curated,g_strdup(a->prefs.curated[i]));
     a->curated_active=a->prefs.curated_active;
     if(g_getenv("WHDGET_GUI_TEST"))a->prefs.filters=filter_all_mask();
     a->pins=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);a->favorites=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);
-    if(!g_getenv("WHDGET_GUI_TEST"))state_load_choices(collection_path(a),&a->prefs.hardware,a->pins,a->favorites,a->ignored);
+    if(!g_getenv("WHDGET_GUI_TEST"))state_load_choices(collection_key(a),&a->prefs.hardware,a->pins,a->favorites,a->ignored);
     neutral_preferences(a);
     if(a->embedded&&a->destination&&dopen_managed_folder(a->destination))
         g_clear_pointer(&a->destination,g_free);
@@ -2219,6 +2286,20 @@ G_MODULE_EXPORT GtkWidget *dopen_collection_v1_create(GtkWindow *window){
     init_app(embedded);
     activate(embedded->app,embedded);
     return embedded->embedded_root;
+}
+G_MODULE_EXPORT void dopen_collection_v1_open_partition(const char *path,const char *partition){
+    if(!embedded)return;
+    if(embedded->busy||embedded->hdf||embedded->native_dialog){
+        message(embedded,GTK_MESSAGE_INFO,"Games & demos destination busy","Finish the current operation and close its HDF before choosing another drive.");
+        return;
+    }
+    confirm_hdf_selected(embedded,path,FALSE,partition);
+}
+G_MODULE_EXPORT char *dopen_collection_v1_mount_status(void){
+    if(!embedded||!embedded->hdf)return NULL;
+    return g_strdup_printf("Games & demos: %s · %s · %s",embedded->image_path,
+        embedded->partition_label?embedded->partition_label:"Partition 1",
+        embedded->busy?"Busy — wait before closing":!hdf_session_check(embedded->hdf)?"Disconnected — close and check image":"Read & write — Close HDF in Games & demos");
 }
 G_MODULE_EXPORT gboolean dopen_collection_v1_can_close(void){
     if(!embedded)return TRUE;
@@ -2240,7 +2321,7 @@ int main(int argc,char **argv) {
     g_clear_object(&a.category);g_clear_object(&a.layout);g_clear_object(&a.selection);g_clear_object(&a.sorted);g_clear_object(&a.filter);g_clear_object(&a.rows);
     if(a.reconcile_timer)g_source_remove(a.reconcile_timer);
     if(a.monitor){g_file_monitor_cancel(a.monitor);g_clear_object(&a.monitor);}
-    g_object_unref(a.app);g_hash_table_unref(a.curated);g_hash_table_unref(a.ignored);g_free(a.issue_flags);g_hash_table_unref(a.pins);g_hash_table_unref(a.favorites);core_clear(&a.catalogue);g_free(a.source);g_free(a.destination);g_free(a.image_path);hdf_session_free(a.hdf);g_free(a.kind);g_free(a.prefs_path);prefs_clear(&a.prefs);g_free(a.username);g_free(a.password);curl_global_cleanup();return rc;
+    g_object_unref(a.app);g_hash_table_unref(a.curated);g_hash_table_unref(a.ignored);g_free(a.issue_flags);g_hash_table_unref(a.pins);g_hash_table_unref(a.favorites);core_clear(&a.catalogue);g_free(a.source);g_free(a.destination);g_free(a.image_path);g_free(a.partition_key);g_free(a.partition_label);hdf_session_free(a.hdf);g_free(a.kind);g_free(a.prefs_path);prefs_clear(&a.prefs);g_free(a.username);g_free(a.password);curl_global_cleanup();return rc;
 }
 
 #endif

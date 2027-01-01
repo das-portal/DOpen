@@ -1211,6 +1211,12 @@ dopen_lister_load(DOpenLister *self)
         self->loading = FALSE;
         return;
     }
+    if (!dopen_pfs3_check_file(self->current_dir, NULL)) {
+        self->location_read_only = TRUE;
+        dopen_lister_set_status(self,"Amiga drive disconnected — eject and check before reopening.");
+        self->loading = FALSE;
+        return;
+    }
     update_location_read_only(self);
     cloud_directory = dopen_lister_is_cloud(self);
 
@@ -1834,7 +1840,8 @@ gboolean
 dopen_lister_is_read_only(DOpenLister *lister)
 {
     g_return_val_if_fail(lister != NULL, TRUE);
-    return lister->archive_root != NULL || lister->location_read_only;
+    return lister->archive_root != NULL || lister->location_read_only ||
+           !dopen_pfs3_check_file(lister->current_dir,NULL);
 }
 
 gboolean

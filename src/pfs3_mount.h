@@ -17,6 +17,8 @@ DOpenPFS3Manager *dopen_pfs3_manager_new(GtkWindow *window,
 void dopen_pfs3_manager_free(DOpenPFS3Manager *manager);
 
 gboolean dopen_pfs3_is_image(GFile *file);
+/* Refuse stale or replaced DOpen-managed mount paths, including after eject. */
+gboolean dopen_pfs3_check_file(GFile *file, GError **error);
 
 /* Double/right click path: open with a verified backup by default, asking only when an RDB has
  * several PFS3 partitions. */
@@ -31,6 +33,8 @@ void dopen_pfs3_show_image_actions(DOpenPFS3Manager *manager,
 /* Used by Disk Manager. A requested partition is re-probed before opening. */
 gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *, GFile *, int, gboolean, DOpenLister *);
 gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *, GFile *);
+gboolean dopen_pfs3_has_image(DOpenPFS3Manager *,const char *);
+char *dopen_pfs3_mount_status(DOpenPFS3Manager *);
 
 /* Returns FALSE without dropping a drive entry if a live mount cannot be
  * safely unmounted.  Callers must keep the application open in that case. */

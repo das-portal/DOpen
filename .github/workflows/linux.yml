@@ -33,6 +33,7 @@ jobs:
           python3 tests/test_drive.py --require-fuse
           python3 tests/test_drive_safety.py --require-fuse --stress
           python3 tests/dot_acceptance_050.py
+          python3 ../tests/partition_workflows.py
           WHDGET_TEST_DRIVE=1 sh tests/test_gui.sh
           bash tests/test_gui_interactions.sh "$GITHUB_WORKSPACE/qualification-evidence"
       - name: Build and test DOpen and its shared filesystem tools
@@ -44,12 +45,13 @@ jobs:
           python3 tests/test_drive.py --require-fuse
           python3 tests/test_drive_safety.py --require-fuse --stress
           python3 tests/dot_acceptance_050.py
+          python3 ../tests/partition_workflows.py --installed
           cd ..
           dpkg-deb --contents dist/*.deb
           (cd dist && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev2-elementary-amd64
+          name: DOpen-2.0-dev3-elementary-amd64
           path: dist/
           if-no-files-found: error

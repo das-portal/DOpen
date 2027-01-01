@@ -142,19 +142,50 @@ class ImageIdentity:
                 os.close(fd)
         self.fd = self.parent_fd = None
 
-def verify_image(image, identity=None):
+def partition_options(image):
+    image_safe(image, True)
+    result = []
+    listing = command(BACKEND / "pfs3tool", "partitions", image)
+    if listing.startswith("No RDB found."):
+        entries = [("raw", "Raw")]
+    else:
+        entries = []
+        for line in listing.splitlines()[1:]:
+            match = re.match(r"^\s*([1-9][0-9]*)\s+(.+?)\s+PFS\\[123]\s+\d+\s+\d+\s+\d+\s+0x[0-9a-fA-F]+$", line)
+            if match:
+                entries.append(match.groups())
+    for idx, device in entries:
+        opts = ["--raw"] if idx == "raw" else ["--partition", idx]
+        info = command(BACKEND / "pfs3tool", "info", image, *opts)
+        values = dict(x.split(":",1) for x in info.splitlines() if ":" in x)
+        name = values["Volume name"].strip()
+        size = int(values["Partition size"].split()[0])
+        options = values["Options"]
+        profile = ("Indexed PFS3" + (" + large files" if "LARGEFILE" in options else "")
+                   if "INDEXING" in options else "Large-file PFS2" if "LARGEFILE" in options else "Classic PFS1")
+        label = f'{device}: {name} — {profile} — {int(size)/1024**2:.0f} MiB'
+        result.append((idx, label.replace("\t"," ").replace("\n"," "), profile))
+    if not result:
+        raise ValueError("No supported PFS partitions.")
+    return result
+
+def verify_image(image, identity=None, partition=None):
     image_safe(image, True)
     if identity:
         identity.check()
-    parts = command(BACKEND / "pfs3tool", "partitions", image).splitlines()
-    if len(parts) != 2 or not parts[1].startswith("1 "):
-        raise ValueError("Only a single RDB partition is supported.")
-    info = command(BACKEND / "pfs3tool", "info", image, "--partition", "1")
-    if not re.search(r"Root disk type:.*0x50465301", info):
-        raise ValueError("Only classic PFS1 data drives are supported in this preview.")
-    hdf.verify(image, 1)
+    choices = partition_options(image)
+    if partition is None:
+        # Retain the safe legacy CLI default; other volumes require explicit intent.
+        if len(choices) != 1 or choices[0][0] != "1" or choices[0][2] != "Classic PFS1":
+            raise ValueError("Select an explicit PFS partition (or raw volume).")
+        partition = "1"
+    partition = str(partition)
+    if not any(idx == partition for idx, _, _ in choices):
+        raise ValueError("Selected PFS partition was not found.")
+    hdf.verify(image, partition)
     if identity:
         identity.check()
+    return partition
 
 # A mount ID is obtained from the actual opened directory, not inferred from
 # the pathname. The native adapter checks the same identity after opening it
@@ -193,11 +224,13 @@ def assert_mount(path, proc):
 def combined(first, later, where):
     return RuntimeError(f"{first}; additionally {where}: {later}")
 
-def mount(image, path, writable, cancellable=True, identity=None):
+def mount(image, path, writable, cancellable=True, identity=None, partition="1"):
     image_safe(image, True)
     if identity:
         identity.check()
-    argv = [BACKEND / "fusepfs3", "--partition", "1"]
+    argv = [BACKEND / "fusepfs3"]
+    if partition != "raw":
+        argv += ["--partition", str(partition)]
     argv += ["--read-write", "--no-backup"] if writable else ["--read-only"]
     argv += [str(image), str(path)]
     proc = subprocess.Popen(argv, stdout=sys.stderr, stderr=sys.stderr)
@@ -240,8 +273,8 @@ def unmount(path, proc):
     mount_guards.pop(Path(path),None)
 
 @contextmanager
-def mount_session(image,path,writable,cancellable=True,identity=None):
-    proc=mount(image,path,writable,cancellable,identity)
+def mount_session(image,path,writable,cancellable=True,identity=None,partition="1"):
+    proc=mount(image,path,writable,cancellable,identity,partition)
     try:
         yield proc
     except BaseException as first:
@@ -320,13 +353,13 @@ def prepare_export(args,image,rows,identity):
         hdf.create(image, [(args.volume,args.mib,False)], hardware=args.hardware)
     if identity is None:
         with ImageIdentity(image) as created:
-            export_mounted(image,rows,created)
+            export_mounted(image,rows,created,"1")
     else:
         identity.check()
-        export_mounted(image,rows,identity)
+        export_mounted(image,rows,identity,getattr(args,"partition",None))
 
-def export_mounted(image,rows,identity):
-    verify_image(image,identity)
+def export_mounted(image,rows,identity,partition=None):
+    partition=verify_image(image,identity,partition)
     check_cancel()
     path = Path(tempfile.mkdtemp(prefix="whdget-pfs-"))
     underlying=path.lstat()
@@ -334,7 +367,7 @@ def export_mounted(image,rows,identity):
     failure=None
     try:
         missing=[]
-        with mount_session(image,path,False,identity=identity) as proc:
+        with mount_session(image,path,False,identity=identity,partition=partition) as proc:
             for source,rel,size,crc in rows:
                 check_cancel()
                 assert_mount(path,proc)
@@ -358,7 +391,7 @@ def export_mounted(image,rows,identity):
         check_cancel()
         if missing:
             try:
-                with mount_session(image,path,True,identity=identity) as proc:
+                with mount_session(image,path,True,identity=identity,partition=partition) as proc:
                     for source,rel,size,crc in missing:
                         check_cancel()
                         if shutil.disk_usage(image.parent).free<size+reserve:
@@ -375,17 +408,17 @@ def export_mounted(image,rows,identity):
         if mounted(path) or path in mount_guards:
             raise failure or RuntimeError(f"Mount still active at {path}; do NOT attach the image.")
         try:
-            verify_image(image,identity)
+            verify_image(image,identity,partition)
             # Verify completed additions after a separate read-only mount,
             # including after cooperative cancellation.
-            with mount_session(image,path,False,cancellable=False,identity=identity) as proc:
+            with mount_session(image,path,False,cancellable=False,identity=identity,partition=partition) as proc:
                 for source,rel,size,crc in completed:
                     assert_mount(path,proc)
                     run_copy("verify",path,str(path/rel),rel,size,crc,cancellable=False)
                     if sha256(source)!=sha256(path/rel):
                         raise ValueError(f"Independent byte hash mismatch after remount: {rel}")
                     assert_mount(path,proc)
-            verify_image(image,identity)
+            verify_image(image,identity,partition)
         except Exception as e:
             if failure:
                 raise combined(failure,e,"post-failure verification") from failure
@@ -434,11 +467,11 @@ def collection_session(args):
     else:
         image_safe(image, True)
     with ImageIdentity(image) as identity:
-        verify_image(image,identity)
+        partition=verify_image(image,identity,"1" if args.create else args.partition)
         path=Path(tempfile.mkdtemp(prefix="whdget-pfs-",dir="/tmp"))
         underlying=path.lstat()
         try:
-            with mount_session(image,path,True,identity=identity) as proc:
+            with mount_session(image,path,True,identity=identity,partition=partition) as proc:
                 identity.check()
                 assert_mount(path,proc)
                 print("MOUNTED",path,*mount_guards[path],sep="\t",flush=True)
@@ -450,7 +483,7 @@ def collection_session(args):
                             break
                 # An orderly EOF is the only normal close request. SIGTERM
                 # also closes safely (e.g. cancellation during opening).
-            verify_image(image,identity)
+            verify_image(image,identity,partition)
         except BaseException as first:
             try: remove_mount_directory(path,underlying)
             except BaseException as later: raise combined(first,later,f"cleanup retained {path}") from first
@@ -465,6 +498,8 @@ def main():
     parser.add_argument("image")
     parser.add_argument("manifest",nargs="?")
     parser.add_argument("--session",action="store_true")
+    parser.add_argument("--list-partitions",action="store_true")
+    parser.add_argument("--partition",help="Explicit RDB index or raw volume")
     parser.add_argument("--create",action="store_true")
     parser.add_argument("--volume",default="WHDLoad")
     parser.add_argument("--mib",type=int,default=1024)
@@ -474,7 +509,10 @@ def main():
     signal.signal(signal.SIGINT,stop)
     signal.signal(signal.SIGTERM,stop)
     try:
-        if args.session:
+        if args.list_partitions:
+            for idx,label,_ in partition_options(Path(args.image).absolute()):
+                print(idx,label,sep="\t")
+        elif args.session:
             if args.create==args.existing: raise ValueError("Choose create or existing HDF.")
             collection_session(args)
         else:

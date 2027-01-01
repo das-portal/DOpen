@@ -22,11 +22,11 @@ static gboolean number(const char *p,uint64_t *n){
     char *end=NULL;errno=0;*n=g_ascii_strtoull(p,&end,10);
     return !errno&&p[0]&&*end=='\0'&&p[0]!='-';
 }
-HdfSession *hdf_session_open(const char *script,const char *image,gboolean create,unsigned mib,GCancellable *cancel,GError **error){
-    HdfSession *s=g_new0(HdfSession,1);s->fd=-1;s->image=g_strdup(image);
+HdfSession *hdf_session_open(const char *script,const char *image,const char *partition,gboolean create,unsigned mib,GCancellable *cancel,GError **error){
+    HdfSession *s=g_new0(HdfSession,1);s->fd=-1;s->image=g_strdup(image);s->partition=g_strdup(partition?partition:"1");
     char *capacity=g_strdup_printf("%u",mib);
     s->process=g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE|G_SUBPROCESS_FLAGS_STDOUT_PIPE,error,
-        "/usr/bin/python3",script,image,"--session","--mib",capacity,create?"--create":"--existing",NULL);
+        "/usr/bin/python3",script,image,"--session","--mib",capacity,create?"--create":"--existing","--partition",s->partition,NULL);
     g_free(capacity);if(!s->process)goto fail;
     s->output=g_data_input_stream_new(g_subprocess_get_stdout_pipe(s->process));
     gulong hook=cancel?g_cancellable_connect(cancel,G_CALLBACK(cancel_open),s->process,NULL):0;
@@ -69,5 +69,5 @@ void hdf_session_free(HdfSession *s){
     if(!s)return;
     if(s->process)hdf_session_close(s,NULL);
     if(s->fd>=0)close(s->fd);
-    g_free(s->image);g_free(s->mount);g_free(s);
+    g_free(s->image);g_free(s->mount);g_free(s->partition);g_free(s);
 }

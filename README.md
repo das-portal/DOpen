@@ -6,9 +6,9 @@ DOpen is a compact native GTK4 application inspired by Directory Opus 4. Use two
 
 This project was developed for personal use, including preparing and managing Amiga files from Linux. It is shared as a foundation for anyone who wants to fork, adapt or continue development. Contributions and independent testing are welcome; there is no commitment to ongoing maintenance, feature requests or support.
 
-> **Current beta: 1.0.2-dev4.** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.19.0-dev1, including experimental indexed and large-file profiles. It is ready for controlled beta testing, not certified as a stable release.
+> **Current development build: 2.0-dev3.** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.19.0-dev1, including experimental indexed and large-file profiles. It is ready for controlled beta testing, not certified as a stable release.
 
-[Download beta packages and see test results](https://github.com/das-portal/DOpen/actions/runs/52580839936) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
+[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-integrated) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
 
 ## Installation
 
@@ -18,9 +18,7 @@ Choose the artifact for your system from the Actions run above. GitHub sign-in m
 
 | System | Architecture | Artifact |
 |---|---|---|
-| Ubuntu 24.04 / elementary OS 8 | x86-64 | `dopen-1.0.2-dev4-elementary-x64` |
-| Debian 13 | x86-64 | `dopen-1.0.2-dev4-debian13-amd64` |
-| Debian 13 / compatible 64-bit Raspberry Pi OS Trixie | ARM64 | `dopen-1.0.2-dev4-debian13-arm64` |
+| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev3-elementary-amd64` |
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -29,12 +27,12 @@ dopen-pfs3fs --version
 dopen
 ```
 
-Install only the matching package and only if its checksum passes. The helper should identify LibPFS3 0.19.0-dev1. DOpen includes its own FUSE helper; a separate LibPFS3 package is not required for mounting. Install AmiDisk Toolbox separately if you want to **create** new HDFs or use its independent verifier and recovery commands.
+Install only the matching package and only if its checksum passes. The helper should identify LibPFS3 0.19.0-dev1. DOpen includes its own FUSE helper; a separate LibPFS3 package is not required for mounting. HDF creation, partition inspection and structural verification are included in **Amiga drives**. **Games & demos** embeds WHDGet. See [DOpen 2.0](DOPEN-2.0.md) for access and resize limitations.
 
 ### Build from source
 
 ```sh
-git clone --branch dev/1.0.2-indexed-pfs3 https://github.com/das-portal/DOpen.git
+git clone --branch dev/2.0-integrated https://github.com/das-portal/DOpen.git
 cd DOpen
 sudo apt install git build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 fuse3
 ./build.sh

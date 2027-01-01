@@ -1,5 +1,19 @@
 # Directory Open changelog
 
+## 2.0.0~dev3 — Integration feedback
+
+- Fixed wizard choices (no floating partition type or PFS profile menus).
+- Single-partition default, add partitions as needed; 4/8/16/32/64 GiB presets.
+- Normal-size command-bank text, clearer workspace labels and common mount status.
+- Automatic disk inspection on tab return, preserve selected volume on refresh,
+  disable write for unwritable images, and identify structural checks correctly.
+- Select the exact PFS volume for WHDGet destinations and exports, with an
+  explicit selection for multi-partition or nonclassic images.
+- Protect the private Linux mount directory and stop stale-path transfers
+  after mount loss. Preserve independent transaction recovery.
+- First-use standalone WHDGet settings fallback, without overwriting existing
+  integrated preferences.
+
 ## 1.0.2~dev4 — Journal-backed writable mounts
 
 - Bundle the 0.19.0-dev1 LibPFS3 helper integration.

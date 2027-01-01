@@ -6,6 +6,8 @@
 #include <gio/gio.h>
 #include <glib/gstdio.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -33,6 +35,9 @@ typedef struct {
     char *helper_error;
     gboolean exited;
     gboolean ready;
+    gboolean lost;
+    int backing_fd;
+    guint64 mount_id;
     guint poll_id;
     guint polls;
 } PFS3Mount;
@@ -46,6 +51,8 @@ struct _DOpenPFS3Manager {
     char *helper;
     char *mount_root;
 };
+
+static DOpenPFS3Manager *active_manager;
 
 typedef struct {
     DOpenPFS3Manager *manager;
@@ -194,7 +201,7 @@ gboolean dopen_pfs3_is_image(GFile *file)
            g_str_has_suffix(lower, ".pfs3");
 }
 
-static gboolean mountpoint_is_active(const char *mount_path)
+static guint64 mountpoint_id(const char *mount_path)
 {
     g_autofree char *contents = NULL;
     g_auto(GStrv) lines = NULL;
@@ -226,8 +233,34 @@ static gboolean mountpoint_is_active(const char *mount_path)
         g_auto(GStrv) fields = g_strsplit(lines[i], " ", 7);
         if (g_strv_length(fields) >= 5 &&
             g_strcmp0(fields[4], escaped_mount_path) == 0)
+            return g_ascii_strtoull(fields[0], NULL, 10);
+    }
+    return FALSE;
+}
+
+static gboolean mountpoint_is_active(const char *path)
+{
+    return mountpoint_id(path) != 0;
+}
+
+static gboolean mount_live(PFS3Mount *mount)
+{
+    return mount->ready && !mount->lost && !mount->exited &&
+           mount->mount_id != 0 && mountpoint_id(mount->mount_path) == mount->mount_id;
+}
+
+gboolean dopen_pfs3_check_file(GFile *file, GError **error)
+{
+    g_autofree char *path = file ? g_file_get_path(file) : NULL;
+    if (!active_manager || !path_has_prefix(path, active_manager->mount_root))
+        return TRUE;
+    for (guint i=0; i<active_manager->mounts->len; i++) {
+        PFS3Mount *mount = g_ptr_array_index(active_manager->mounts,i);
+        if (path_has_prefix(path,mount->mount_path) && mount_live(mount))
             return TRUE;
     }
+    g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,
+        "Amiga drive disconnected. Eject it and check the image before reopening.");
     return FALSE;
 }
 
@@ -303,6 +336,10 @@ static gboolean unmount_one(PFS3Mount *mount)
     }
 
     if (mountpoint_is_active(mount->mount_path)) {
+        if (mount->mount_id && mountpoint_id(mount->mount_path) != mount->mount_id) {
+            show_error(manager,"Mount identity changed","DOpen will not unmount a replacement filesystem.");
+            return FALSE;
+        }
         g_autofree char *fusermount = g_find_program_in_path("fusermount3");
         gint status;
         if (fusermount == NULL) fusermount = g_find_program_in_path("fusermount");
@@ -342,6 +379,7 @@ static void mount_free(PFS3Mount *mount)
 {
     if (mount == NULL) return;
     if (mount->poll_id != 0) g_source_remove(mount->poll_id);
+    if (mount->backing_fd >= 0) close(mount->backing_fd);
     if (mount->mount_path != NULL) g_rmdir(mount->mount_path);
     if (mount->process != NULL)
         g_object_set_data(G_OBJECT(mount->process), "dopen-pfs3-mount", NULL);
@@ -370,12 +408,37 @@ static gboolean poll_mount_ready(gpointer user_data)
 {
     PFS3Mount *mount = user_data;
     DOpenPFS3Manager *manager = mount->manager;
+    if (mount->ready) {
+        if (!mount_live(mount)) {
+            mount->lost = TRUE;
+            mount->poll_id = 0;
+            DOpenLister *listers[] = {manager->left, manager->right};
+            for (guint i=0; i<2; i++) {
+                g_autoptr(GFile) dir = dopen_lister_get_current_dir(listers[i]);
+                g_autofree char *path = dir ? g_file_get_path(dir) : NULL;
+                if (path_has_prefix(path,mount->mount_path)) {
+                    dopen_lister_refresh(listers[i]);
+                    dopen_lister_set_status(listers[i],"Amiga drive disconnected — eject and check before reopening.");
+                }
+            }
+            return G_SOURCE_REMOVE;
+        }
+        return G_SOURCE_CONTINUE;
+    }
     mount->polls++;
     if (!mount->exited && mountpoint_is_active(mount->mount_path)) {
         const char *status = mount->writable
             ? "Writable PFS3 mounted. Eject to close safely."
             : "PFS3 mounted read-only.";
-        mount->poll_id = 0;
+        mount->mount_id = mountpoint_id(mount->mount_path);
+        /* The opened descriptor still refers to the hidden host directory.
+         * Never allow a stale path to publish to Linux after FUSE disconnects. */
+        if (!mount->mount_id || fchmod(mount->backing_fd, 0000) != 0) {
+            mount->poll_id = 0;
+            show_error(manager,"Could not protect mount","No files were opened. Eject the image before retrying.");
+            if (unmount_one(mount)) g_ptr_array_remove(manager->mounts,mount);
+            return G_SOURCE_REMOVE;
+        }
         mount->ready = TRUE;
         ami_drives_add_temporary_mount(manager->drives, mount->label,
             mount->mount_path, mount->image_path, mount->writable,
@@ -387,7 +450,7 @@ static gboolean poll_mount_ready(gpointer user_data)
             dopen_lister_open_path(mount->second_target, mount->mount_path);
             dopen_lister_set_status(mount->second_target, status);
         }
-        return G_SOURCE_REMOVE;
+        return G_SOURCE_CONTINUE;
     }
     if (mount->exited || mount->polls >= 36000) {
         const char *message = mount->helper_error;
@@ -409,10 +472,10 @@ static gboolean poll_mount_ready(gpointer user_data)
 
 static void open_existing_mount(PFS3Mount *mount, DOpenLister *target)
 {
-    if (mount->poll_id) {
+    if (!mount->ready && mount->poll_id) {
         if (target != mount->target) mount->second_target = target;
         dopen_lister_set_status(target, "Opening PFS3 volume…");
-    } else if (mount->ready && mountpoint_is_active(mount->mount_path)) {
+    } else if (mount_live(mount)) {
         dopen_lister_open_path(target, mount->mount_path);
     } else {
         show_error(mount->manager, "Mount disconnected", "Eject this volume before reopening it.");
@@ -449,6 +512,11 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
     }
     mount = g_new0(PFS3Mount, 1);
     mount->manager = manager;
+    mount->backing_fd = open(mount_path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (mount->backing_fd < 0) {
+        show_error(manager,"Could not protect mount",g_strerror(errno));
+        g_rmdir(mount_path); g_free(mount); return;
+    }
     mount->image_path = g_strdup(image_path);
     mount->has_image_stat = g_stat(image_path, &mount->image_stat) == 0;
     mount->mount_path = g_steal_pointer(&mount_path);
@@ -555,7 +623,7 @@ static void show_image_dialog(DOpenPFS3Manager *manager, GFile *image,
     if (have_existing) {
         gtk_widget_set_sensitive(read_only, FALSE);
         gtk_dialog_add_button(GTK_DIALOG(dialog),
-            existing->poll_id != 0 ? "Cancel opening" : "Eject mounted partition", 1001);
+            !existing->ready && existing->poll_id != 0 ? "Cancel opening" : "Eject mounted partition", 1001);
     }
     gtk_widget_set_margin_start(box, 14); gtk_widget_set_margin_end(box, 14);
     gtk_widget_set_margin_top(box, 12); gtk_widget_set_margin_bottom(box, 12);
@@ -654,6 +722,26 @@ gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *manager, GFile *image,
     return FALSE;
 }
 
+gboolean dopen_pfs3_has_image(DOpenPFS3Manager *manager,const char *path)
+{
+    return manager && find_mount(manager,path) != NULL;
+}
+
+char *dopen_pfs3_mount_status(DOpenPFS3Manager *manager)
+{
+    if (!manager || !manager->mounts->len) return NULL;
+    GString *text=g_string_new(NULL);
+    for(guint i=0;i<manager->mounts->len;i++){
+        PFS3Mount *m=g_ptr_array_index(manager->mounts,i);
+        if(i) g_string_append(text,"  |  ");
+        g_autofree char *name=g_path_get_basename(m->image_path);
+        g_string_append_printf(text,"Files: %s · %s · %s",name,m->label,
+            !m->ready?"Opening":!mount_live(m)?"Disconnected — eject and check":
+            m->writable?"Read & write — Eject in Files":"Read-only — Eject in Files");
+    }
+    return g_string_free(text,FALSE);
+}
+
 gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *manager, GFile *image)
 {
     g_autofree char *path = g_file_get_path(image);
@@ -710,6 +798,7 @@ DOpenPFS3Manager *dopen_pfs3_manager_new(GtkWindow *window, DOpenLister *left,
     const char *runtime = g_get_user_runtime_dir();
     manager->window = window; manager->left = left; manager->right = right;
     manager->drives = drives;
+    active_manager = manager;
     manager->mounts = g_ptr_array_new_with_free_func((GDestroyNotify)mount_free);
     manager->helper = find_helper();
     manager->mount_root = g_build_filename(runtime != NULL ? runtime : g_get_user_cache_dir(),
@@ -744,6 +833,7 @@ void dopen_pfs3_manager_free(DOpenPFS3Manager *manager)
     if (manager == NULL) return;
     (void)dopen_pfs3_unmount_all(manager);
     g_clear_pointer(&manager->mounts, g_ptr_array_unref);
+    if (active_manager == manager) active_manager = NULL;
     g_free(manager->helper); g_free(manager->mount_root);
     g_free(manager);
 }

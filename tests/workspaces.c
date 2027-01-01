@@ -37,7 +37,7 @@ int main(int argc,char **argv) {
         "assert not d.view.busy and len(d.view.rows)==2, d.view.status.get_text()\n"
         "assert 'virtual capacity' in d.view.capacity.get_text()\n"
         "assert d.view.check.get_sensitive()\n"
-        "assert d.view.backups_button.get_label()=='Backups'\n"
+        "assert d.view.backups_button.get_label()=='Backup folder'\n"
 
         "d.view.select(1)\n"
         "assert d.view.rows[d.view.selected][0]=='2'\n"
@@ -58,10 +58,36 @@ int main(int argc,char **argv) {
     g_assert_true(dopen_pfs3_unmount_all(state->pfs3));
     gtk_stack_set_visible_child(GTK_STACK(state->pages),state->disk_page);
     drain_events();
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
     run_python("assert d.view.image is not None\n"
+               "assert d.view.rows[d.view.selected][0]=='2'\n"
                "assert d.view.drop_image(None,d.Gdk.FileList.new_from_list([d.Gio.File.new_for_path(str(d.view.image))]),0,0)\n");
     for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
-    run_python("assert not d.view.busy and len(d.view.rows)==2\n");
+    run_python("assert not d.view.busy and len(d.view.rows)==2\n"
+        "assert d.view.rows[d.view.selected][0]=='2'\n"
+        "d.view.image.chmod(0o444)\n"
+        "d.view.refresh()\n");
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
+    run_python("assert not d.view.write.get_sensitive()\n"
+        "assert d.view.rows[d.view.selected][0]=='2'\n"
+        "d.view.image.chmod(0o644)\n"
+        "d.view.refresh()\n");
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
+    run_python("assert d.view.write.get_sensitive()\n"
+        "d.view.create()\n"
+        "w=d.view.wizard\n"
+        "w.path.set_text(str(d.view.image.parent/'wizard-unused.hdf'))\n"
+        "w.size.set_value(8192)\n"
+        "w.forward()\n"
+        "assert len(w.rows)==1 and w.rows[0][1]==8191\n"
+        "assert len(w.filesystem.buttons)==4\n"
+        "w.filesystem.set_selected(2)\n"
+        "w.append()\n"
+        "assert len(w.rows)==2\n");
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
+    run_python("assert w.filesystem.get_selected()==2\n"
+        "assert not isinstance(w.filesystem,d.Gtk.DropDown)\n"
+        "w.close()\n");
     g_assert_cmpint(gtk_event_controller_get_propagation_phase(state->file_shortcuts),==,GTK_PHASE_NONE);
     gtk_stack_set_visible_child(GTK_STACK(state->pages),state->collection_page);
     drain_events();

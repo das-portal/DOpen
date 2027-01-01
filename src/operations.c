@@ -3,6 +3,7 @@
 #include "operations.h"
 #include "amiga_bridge.h"
 #include "cloud.h"
+#include "pfs3_mount.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -353,6 +354,7 @@ copy_tree_to(GFile *source,
     g_autoptr(GError) local_error = NULL;
     if (error == NULL)
         error = &local_error;
+    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return FALSE;
     GFileType type = g_file_query_file_type(source,
                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                              NULL);
@@ -386,7 +388,7 @@ copy_tree_to(GFile *source,
                            active_progress != NULL ? active_progress->cancellable : NULL,
                            active_progress != NULL ? progress_copy_cb : NULL,
                            active_progress,
-                           error);
+                           error) && dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error);
     }
 
     if (active_progress != NULL && g_cancellable_is_cancelled(active_progress->cancellable)) {
@@ -444,7 +446,7 @@ copy_tree_to(GFile *source,
                                    NULL);
         }
     }
-    return TRUE;
+    return dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error);
 }
 
 /* GIO can move ordinary files across filesystems, but deliberately refuses to
@@ -465,6 +467,7 @@ move_tree_to(GFile *source,
     if (destination_must_be_preserved != NULL)
         *destination_must_be_preserved = FALSE;
 
+    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return FALSE;
     if (g_file_move(source,
                     target,
                     G_FILE_COPY_NOFOLLOW_SYMLINKS,
@@ -472,7 +475,9 @@ move_tree_to(GFile *source,
                     NULL,
                     NULL,
                     &move_error)) {
-        return TRUE;
+        if (dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error)) return TRUE;
+        if (destination_must_be_preserved) *destination_must_be_preserved = TRUE;
+        return FALSE;
     }
 
     type = g_file_query_file_type(source,
@@ -514,6 +519,7 @@ delete_tree_file(GFile *file, GError **error)
     if (error == NULL)
         error = &local_error;
 
+    if (!dopen_pfs3_check_file(file,error)) return FALSE;
     file_info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
                                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                  NULL, error);
@@ -1226,6 +1232,7 @@ transfer_one_to_target(DOpenOperationContext *ctx,
                                G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                NULL) == G_FILE_TYPE_DIRECTORY;
 
+    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return TRANSFER_FAILED;
     if (source_path == NULL) {
         g_set_error_literal(error,
                             G_IO_ERROR,

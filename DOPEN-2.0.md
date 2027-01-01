@@ -1,11 +1,13 @@
 # DOpen 2.0 development integration
 
-Files keeps the original DOpen dual-pane file operations. Disk Manager adds a
+Files keeps the original DOpen dual-pane file operations. Amiga drives adds a
 full-width view and uses AmiDisk's verified GTK4 image-creation wizard: raw
 classic images or partitioned PFS1, PFS2, indexed PFS3 and indexed PFS3 with
 large files. As in the upstream wizard, the profile is selected for the
 whole image. It supports one to eight partitions, verified embedded handlers,
 boot flags and first DH number, within the existing profile/size restrictions.
+Creation starts with one volume; add additional partitions if required.
+Capacity shortcuts select 4, 8, 16, 32 and 64 GiB total images.
 
 Disk inspection and validation are read-only. The selected partition opens
 in Files via DOpen's own FUSE manager, with read-only and explicit write
@@ -38,3 +40,13 @@ resolve to DOpen's pinned LibPFS3 build. WHDGet's own writable sessions close
 before DOpen can quit. Eject a drive from Files before opening it as an HDF
 destination in WHDGet. Advisory locks cannot arbitrate against emulators that
 ignore them.
+
+Games & demos can select an existing raw volume or an explicit RDB partition
+with classic PFS1, large-file PFS2 or indexed PFS3. A multi-partition image
+requires an explicit selection; new images created by WHDGet itself remain
+classic single-partition archive drives. The collection cache is partition-aware.
+Both mount owners are shown in the common status line. First use reads existing
+standalone WHDGet preferences only if no integrated settings exist; it saves
+to DOpen’s separate settings file. Existing mount locks prevent concurrent writes.
+The Files mount layer protects the hidden Linux directory and rejects stale
+mount paths if a helper disconnects. Always check the HDF after unexpected loss.

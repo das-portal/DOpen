@@ -17,6 +17,8 @@ typedef struct {
     GtkWidget *outer_paned;
     GtkWidget *pages, *files_page, *disk_page, *collection_page;
     GtkEventController *file_shortcuts;
+    GtkWidget *mount_status;
+    guint mount_status_timer;
     GtkWidget *settings_popover;
     GtkCssProvider *text_css_provider;
     double text_scale;
@@ -477,7 +479,7 @@ install_css(GtkApplication *application)
         ".drive-header button { min-width: 22px; min-height: 22px; padding: 0; }\n"
         ".command-bank { padding: 4px 5px 5px 5px; }\n"
         ".command-group { padding: 2px; }\n"
-        ".command-group button { min-height: 22px; padding: 1px 5px; font-size: 0.79em; }\n"
+        ".command-group button { min-height: 26px; padding: 2px 5px; font-size: 1em; }\n"
         ".command-group button:disabled { opacity: 0.43; }\n"
         ".group-basic button { background: #315f91; color: white; }\n"
         ".group-basic button:hover { background: #3e73ab; }\n"
@@ -1644,6 +1646,7 @@ static void
 state_free(gpointer data)
 {
     AppState *state = data;
+    if(state->mount_status_timer)g_source_remove(state->mount_status_timer);
     dopen_pfs3_manager_free(state->pfs3);
     dopen_operation_context_clear(&state->operations);
     g_clear_object(&state->text_css_provider);
@@ -1744,6 +1747,34 @@ disk_eject_volume(const char *path, gpointer data)
     if (dopen_pfs3_eject_image(state->pfs3,image)) dopen_disk_show(path);
 }
 
+static gboolean
+disk_files_mounted(const char *path,gpointer data)
+{
+    return dopen_pfs3_has_image(((AppState *)data)->pfs3,path);
+}
+
+static void
+disk_use_for_games(const char *path,const char *part,gpointer data)
+{
+    AppState *state=data;
+    gtk_stack_set_visible_child(GTK_STACK(state->pages),state->collection_page);
+    dopen_collection_open_partition(path,part);
+}
+
+static gboolean
+update_mount_status(gpointer data)
+{
+    AppState *state=data;
+    g_autofree char *files=dopen_pfs3_mount_status(state->pfs3);
+    g_autofree char *games=dopen_collection_mount_status();
+    g_autofree char *text=files&&games?g_strjoin("  |  ",files,games,NULL):g_strdup(files?files:games?games:"No Amiga drives open");
+    if(g_strcmp0(text,gtk_label_get_text(GTK_LABEL(state->mount_status)))){
+        gtk_label_set_text(GTK_LABEL(state->mount_status),text);
+        gtk_widget_set_tooltip_text(state->mount_status,text);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 static void
 manage_disk_clicked(GtkButton *button, gpointer data)
 {
@@ -1842,13 +1873,24 @@ on_activate(GtkApplication *application, gpointer user_data)
     state->disk_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     state->collection_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     gtk_stack_add_titled(GTK_STACK(state->pages),root,"files","Files");
-    gtk_stack_add_titled(GTK_STACK(state->pages),state->disk_page,"disks","Disk Manager");
-    gtk_stack_add_titled(GTK_STACK(state->pages),state->collection_page,"whdget","WHDGet");
+    gtk_stack_add_titled(GTK_STACK(state->pages),state->disk_page,"disks","Amiga drives");
+    gtk_stack_add_titled(GTK_STACK(state->pages),state->collection_page,"whdget","Games & demos");
     GtkWidget *switcher = gtk_stack_switcher_new();
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher),GTK_STACK(state->pages));
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header),switcher);
-    gtk_window_set_child(GTK_WINDOW(window),state->pages);
-    dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_eject_volume,state);
+    GtkWidget *shell=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_box_append(GTK_BOX(shell),state->pages);
+    gtk_box_append(GTK_BOX(shell),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    state->mount_status=gtk_label_new("No Amiga drives open");
+    gtk_label_set_ellipsize(GTK_LABEL(state->mount_status),PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_xalign(GTK_LABEL(state->mount_status),0);
+    gtk_widget_set_margin_start(state->mount_status,8);
+    gtk_widget_set_margin_end(state->mount_status,8);
+    gtk_widget_set_margin_top(state->mount_status,3);
+    gtk_widget_set_margin_bottom(state->mount_status,3);
+    gtk_box_append(GTK_BOX(shell),state->mount_status);
+    gtk_window_set_child(GTK_WINDOW(window),shell);
+    dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_eject_volume,disk_use_for_games,disk_files_mounted,state);
 
     outer = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     state->outer_paned = outer;
@@ -1943,6 +1985,7 @@ on_activate(GtkApplication *application, gpointer user_data)
     install_bank_modifier_controller(state);
     install_shortcuts(state);
     g_signal_connect(state->pages,"notify::visible-child",G_CALLBACK(workspace_changed),state);
+    state->mount_status_timer=g_timeout_add(750,update_mount_status,state);
     if (start_maximized)
         gtk_window_maximize(GTK_WINDOW(window));
     gtk_window_present(GTK_WINDOW(window));

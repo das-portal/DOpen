@@ -18,6 +18,10 @@ static GtkWidget *disk_holder;
 static DOpenOpenVolume open_volume;
 static DOpenEjectVolume eject_volume;
 static gpointer host_data;
+static DOpenUseForGames use_for_games;
+static DOpenImageMounted files_mounted;
+static void (*collection_open_partition)(const char *,const char *);
+static char *(*collection_mount_status)(void);
 static PyObject *disk_module;
 static gboolean python_ready;
 static gboolean disk_failed;
@@ -39,9 +43,23 @@ static PyObject *host_eject(PyObject *self, PyObject *args)
     eject_volume(path, host_data);
     Py_RETURN_NONE;
 }
+static PyObject *host_games(PyObject *self,PyObject *args)
+{
+    const char *path,*part;(void)self;
+    if(!PyArg_ParseTuple(args,"ss",&path,&part))return NULL;
+    use_for_games(path,part,host_data);Py_RETURN_NONE;
+}
+static PyObject *host_mounted(PyObject *self,PyObject *args)
+{
+    const char *path;(void)self;
+    if(!PyArg_ParseTuple(args,"s",&path))return NULL;
+    return PyBool_FromLong(files_mounted(path,host_data));
+}
 static PyMethodDef methods[] = {
     {"open_volume", host_open, METH_VARARGS, NULL},
     {"eject_volume", host_eject, METH_VARARGS, NULL},
+    {"use_for_games",host_games,METH_VARARGS,NULL},
+    {"files_mounted",host_mounted,METH_VARARGS,NULL},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef host_module = {
@@ -50,12 +68,13 @@ static struct PyModuleDef host_module = {
 PyMODINIT_FUNC PyInit_dopen_host(void) { return PyModule_Create(&host_module); }
 
 void dopen_workspace_setup(GtkWindow *window, GtkWidget *holder,
-                           DOpenOpenVolume open, DOpenEjectVolume eject, gpointer data)
+                           DOpenOpenVolume open, DOpenEjectVolume eject,DOpenUseForGames games,DOpenImageMounted mounted,gpointer data)
 {
     disk_holder = holder;
     open_volume = open;
     eject_volume = eject;
     host_data = data;
+    use_for_games=games;files_mounted=mounted;
     gtk_widget_set_name(GTK_WIDGET(window), "dopen-main-window");
     gtk_widget_set_name(holder, "dopen-disk-holder");
 }
@@ -127,6 +146,8 @@ GtkWidget *dopen_collection_create(GtkWindow *window)
     GModule *module = g_module_open(DOPEN_COLLECTION_MODULE, G_MODULE_BIND_LOCAL);
     if (module && g_module_symbol(module, "dopen_collection_v1_create", (gpointer *)&create)
         && g_module_symbol(module, "dopen_collection_v1_can_close", (gpointer *)&collection_can_close)) {
+        g_module_symbol(module,"dopen_collection_v1_open_partition",(gpointer *)&collection_open_partition);
+        g_module_symbol(module,"dopen_collection_v1_mount_status",(gpointer *)&collection_mount_status);
         g_module_make_resident(module);
         GtkWidget *widget = create(window);
         if (widget) return widget;
@@ -143,4 +164,13 @@ GtkWidget *dopen_collection_create(GtkWindow *window)
 gboolean dopen_collection_can_close(void)
 {
     return !collection_can_close || collection_can_close();
+}
+
+void dopen_collection_open_partition(const char *path,const char *part)
+{
+    if(collection_open_partition)collection_open_partition(path,part);
+}
+char *dopen_collection_mount_status(void)
+{
+    return collection_mount_status?collection_mount_status():NULL;
 }

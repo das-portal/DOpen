@@ -52,6 +52,7 @@ class DiskWorkspace(Gtk.Box):
         self.owner, self.image, self.rows = owner, None, []
         self.selected, self.busy, self.wizard, self._chooser = 0, False, None, None
         self.settings = ui.Settings()
+        self._selection_key = None
         backup = self.settings.data.get('backup')
         self.backup = Path(backup) if isinstance(backup,str) and backup else Path.home()/'AmiDisk Backups'
         self.recent = Gtk.MenuButton(label='Recent images')
@@ -66,7 +67,7 @@ class DiskWorkspace(Gtk.Box):
         self.new_button = ui.btn('Create Amiga drive…', self.create, 'suggested-action')
         self.open_button = ui.btn('Open HDF…', self.choose)
         self.refresh_button = ui.btn('Refresh', self.refresh)
-        self.backups_button = Gtk.MenuButton(label='Backups')
+        self.backups_button = Gtk.MenuButton(label='Backup folder')
         backup_menu = Gtk.Popover()
         backup_actions = ui.box(ui.V, 4, 8)
         backup_actions.append(ui.btn('Open backup folder',lambda:(backup_menu.popdown(),self.open_backups()),'flat'))
@@ -92,8 +93,9 @@ class DiskWorkspace(Gtk.Box):
         self.browse = ui.btn('Browse read-only', lambda:self.open_volume(False))
         self.write = ui.btn('Open for writing…', lambda:self.open_volume(True))
         self.check = ui.btn('Check partition', self.verify)
+        self.games = ui.btn('Use for games & demos…', self.use_for_games)
         self.eject = ui.btn('Eject image', self.eject_image)
-        for w in (self.browse,self.write,self.check,self.eject):
+        for w in (self.browse,self.write,self.check,self.games,self.eject):
             self.partition_buttons.append(w)
         self.append(self.partition_buttons)
         self.append(Gtk.Separator())
@@ -133,9 +135,11 @@ class DiskWorkspace(Gtk.Box):
 
     def controls(self):
         available = bool(self.rows) and not self.busy
-        for button in (self.browse,self.write,self.check): button.set_sensitive(available)
-        self.eject.set_sensitive(self.image is not None and not self.busy)
-        if available and self.image.suffix.lower()==".bak": self.write.set_sensitive(False)
+        mounted = self.image is not None and dopen_host.files_mounted(str(self.image))
+        available = available and not mounted
+        for button in (self.browse,self.check,self.games): button.set_sensitive(available)
+        self.write.set_sensitive(available and self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK))
+        self.eject.set_sensitive(mounted and not self.busy)
         self.new_button.set_sensitive(not self.busy)
         self.open_button.set_sensitive(not self.busy)
         self.recent.set_sensitive(not self.busy)
@@ -187,7 +191,7 @@ class DiskWorkspace(Gtk.Box):
             self.busy = False
             self.controls()
             if error:
-                self.status.set_text('Operation stopped — '+error)
+                self.status.set_text('Operation stopped — '+error+('\nIf the image is open in Games & demos or an emulator, close it there and Refresh.' if self.image else ''))
             else:
                 self.status.set_text('')
                 done(result)
@@ -201,12 +205,19 @@ class DiskWorkspace(Gtk.Box):
     def load(self, path):
         if self.busy: return
         p = Path(path).absolute()
+        if p != self.image:
+            self._selection_key = None
         self.image = p
         self.rows = []
         ui.clear(self.tiles)
         self.name.set_text(p.name)
         self.capacity.set_text(str(p))
         self.detail.set_text('')
+        if dopen_host.files_mounted(str(p)):
+            self.capacity.set_text('Drive open in Files — eject to refresh usage and partition details.')
+            self.status.set_text('Eject the image before changing partitions or using it for games and demos.')
+            self.controls()
+            return
         self.run('Inspecting disk…', lambda:partitions(p), self.loaded)
 
     def loaded(self, result):
@@ -215,24 +226,25 @@ class DiskWorkspace(Gtk.Box):
         previous = self.settings.data.get('recent', [])
         if not isinstance(previous, list): previous = []
         self.settings.save(recent=([str(self.image)]+[p for p in previous if p!=str(self.image)])[:15])
-        self.select(0)
-        self.controls()
+        i = next((i for i,row in enumerate(self.rows) if row[:3] == self._selection_key), 0)
+        self.select(i)
 
     def refresh(self):
         if self.image: self.load(self.image)
 
     def select(self, i):
         self.selected = i
+        self._selection_key = self.rows[i][:3]
         ui.clear(self.tiles)
         for k,(idx,dev,name,cap,free,profile) in enumerate(self.rows):
             tile = ui.UsageTile(('' if idx=='raw' else dev+' — ')+name,cap,free,k==i,lambda k=k:self.select(k))
             self.tiles.append(tile)
         idx,dev,name,cap,free,profile = self.rows[i]
         self.detail.set_text(f'{name}:  •  {profile}  •  {ui.sizes(cap-free,cap)} used (including reserved)  •  {ui.sizes(free,cap)} available')
-        self.write.set_sensitive(self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK))
+        self.controls()
 
     def open_volume(self, write):
-        if self.busy or not self.rows: return
+        if self.busy or not self.rows or (write and not self.write.get_sensitive()): return
         idx = self.rows[self.selected][0]
         image = str(self.image)
         action = lambda:dopen_host.open_volume(image, -1 if idx=='raw' else int(idx), write)
@@ -241,6 +253,10 @@ class DiskWorkspace(Gtk.Box):
                        'Keep your own verified backup. DOpen uses transaction recovery, with no automatic full-image backup. Continue?',action)
         else: action()
 
+    def use_for_games(self):
+        if self.games.get_sensitive() and self.rows:
+            dopen_host.use_for_games(str(self.image), self.rows[self.selected][0])
+
     def eject_image(self):
         if self.image: dopen_host.eject_volume(str(self.image))
 
@@ -248,7 +264,7 @@ class DiskWorkspace(Gtk.Box):
         if self.rows:
             image, idx = self.image, self.rows[self.selected][0]
             self.run('Checking partition…', lambda:hdf.verify(image,idx),
-                     lambda _:self.status.set_text('Volume checks passed.'))
+                     lambda _:self.status.set_text('Filesystem structural checks passed (not a file-content comparison).'))
 
 def show(path=None):
     global view
@@ -261,6 +277,9 @@ def show(path=None):
         holder.append(view)
         view.set_vexpand(True)
     if path: view.load(path)
+    elif view.image and not view.busy:
+        # Let any explicit image-open request triggered by the tab switch go first.
+        GLib.idle_add(lambda: (view.refresh(), GLib.SOURCE_REMOVE)[1])
 
 def can_close():
     if view is None: return True

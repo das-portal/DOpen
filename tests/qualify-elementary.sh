@@ -12,6 +12,7 @@ export XDG_CACHE_HOME=$(mktemp -d)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"' EXIT
 test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse
+# All image fixtures are disposable.
 for f in pfs3.c pfs3_write.c pfs3_transaction.c pfs3.h pfs3_internal.h; do
     cmp "vendor/libpfs3/$f" "$upstream/src/$f"
 done
@@ -52,6 +53,7 @@ fi
 timeout 90 xvfb-run -a -s '-screen 0 1280x720x24' dbus-run-session build/workspaces "$scratch/two.hdf"
 timeout 90 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session build/workspaces "$scratch/two.hdf"
 "$upstream/pfs3tool" verify "$scratch/two.hdf" --partition 2
+bash tests/combined.sh "$upstream"
 # Real installed DOpen executable also starts with valid dependencies.
 timeout 6 xvfb-run -a dbus-run-session /usr/bin/dopen || test $? = 124
 (cd dist && sha256sum *.deb > SHA256SUMS)

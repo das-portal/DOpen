@@ -14,13 +14,41 @@ import time
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Gdk', '4.0')
-from gi.repository import Gtk, Gdk, Gio, GLib, Pango
+from gi.repository import Gtk, Gdk, Gio, GLib, GObject, Pango
 import hdf
 
 H, V = Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL
 PROFILES = list(hdf.PROFILES)
 PROFILE_TITLES = ['Standard (PFS1)', 'Files over 4 GiB (PFS2, experimental)',
                   'Indexed folders (PFS3, experimental)', 'Indexed folders + large files (PFS3, experimental)']
+
+
+class Choices(Gtk.Box):
+    """Short fixed lists: no floating popover or focus-driven popup scrolling."""
+    __gsignals__ = {'selection-changed': (GObject.SignalFlags.RUN_FIRST, None, ())}
+
+    def __init__(self, titles):
+        super().__init__(orientation=V, spacing=3)
+        self.buttons = []
+        for i, title in enumerate(titles):
+            button = Gtk.CheckButton(label=title)
+            if self.buttons:
+                button.set_group(self.buttons[0])
+            else:
+                button.set_active(True)
+            self.buttons.append(button)
+            self.append(button)
+            button.connect('toggled', self.changed)
+
+    def changed(self, button):
+        if button.get_active():
+            self.emit('selection-changed')
+
+    def get_selected(self):
+        return next(i for i, b in enumerate(self.buttons) if b.get_active())
+
+    def set_selected(self, i):
+        self.buttons[i].set_active(True)
 
 
 def box(orientation=V, spacing=6, margin=0):
@@ -246,23 +274,20 @@ class Wizard(Gtk.Window):
         self.size = Gtk.SpinButton.new_with_range(9, hdf.MAX_MIB, 1)
         self.size.set_value(4096)
         row.append(expand(self.size))
-        for gib in (4, 16, 32, 48, 64):
+        for gib in (4, 8, 16, 32, 64):
             row.append(btn(f'{gib} GiB', lambda gib=gib: self.size.set_value(gib*1024)))
         dest.append(row)
         dest.append(lab('Disk type'))
-        self.layoutType = Gtk.DropDown.new_from_strings(['Partitioned disk (RDB)', 'Single volume (raw)'])
+        self.layoutType = Choices(['Partitioned disk (RDB)', 'Single volume (raw)'])
         dest.append(self.layoutType)
         dest.append(lab('A partitioned disk works like an Amiga hard drive. A single volume is for emulators.', 'dim-label', True))
-        self.games = Gtk.CheckButton(label='Make a disk for WHDLoad games')
-        self.games.connect('toggled', lambda w: self.game_preset(w.get_active()))
-        dest.append(self.games)
         row = box(H)
         row.append(lab('First drive number (DH)'))
         self.device = Gtk.SpinButton.new_with_range(0, 92, 1)
         row.append(self.device)
         row.append(lab('Choose a number not already used by your Amiga.', 'dim-label', True))
         dest.append(row)
-        self.layoutType.connect('notify::selected', lambda w, *_: self.device.set_sensitive(w.get_selected()==0))
+        self.layoutType.connect('selection-changed', lambda w, *_: self.device.set_sensitive(w.get_selected()==0))
         row = box(H)
         self.emu = Gtk.CheckButton(label='Emulator')
         self.real = Gtk.CheckButton(label='Real Amiga')
@@ -275,12 +300,10 @@ class Wizard(Gtk.Window):
         edit.append(row)
         self.hint = lab('', 'dim-label', True)
         edit.append(self.hint)
-        row = box(H)
-        row.append(lab('File system'))
-        self.filesystem = Gtk.DropDown.new_from_strings(PROFILE_TITLES)
-        row.append(expand(self.filesystem))
-        edit.append(row)
-        self.filesystem.connect('notify::selected', lambda *_: self.filesystem_changed())
+        edit.append(lab('File system', 'heading'))
+        self.filesystem = Choices(PROFILE_TITLES)
+        edit.append(self.filesystem)
+        self.filesystem.connect('selection-changed', lambda *_: self.filesystem_changed())
         self.diagram = Gtk.DrawingArea()
         self.diagram.set_content_height(48)
         self.diagram.set_draw_func(self.draw_partitions)
@@ -330,14 +353,6 @@ class Wizard(Gtk.Window):
     def choose(self):
         choose_paths(self, 'Choose trusted file system driver', Gtk.FileChooserAction.OPEN,
                      lambda p: self.handler.set_text(str(p[0])))
-
-    def game_preset(self, enabled):
-        if enabled:
-            self.layoutType.set_selected(0)
-            self.size.set_value(hdf.MAX_MIB)
-            if self.path.get_text() == str(Path.home()/'Amiga1200.hdf'):
-                self.path.set_text(str(Path.home()/'WHDLoad.hdf'))
-        self.device.set_value(int(enabled))
 
     def dev(self, i):
         return 'Raw' if self.raw else f'DH{self.first_device+i}'
@@ -408,14 +423,10 @@ class Wizard(Gtk.Window):
             self.raw = bool(self.layoutType.get_selected())
             total = self.size.get_value_as_int()-int(not self.raw)
             self.first_device = 0 if self.raw else self.device.get_value_as_int()
-            games = self.games.get_active()
-            config = (total, self.raw, self.first_device, games)
+            config = (total, self.raw, self.first_device)
             if self.config!=config:
                 self.config = config
-                self.rows = [['WHDLoad' if games else 'Work', total, False]]
-                if not self.raw and not games and total>=32:
-                    first = (total+1)//4
-                    self.rows = [['System', first, True], ['Work', total-first, False]]
+                self.rows = [['Work', total, False]]
                 self.more.set_sensitive(not self.raw)
                 if self.raw:
                     self.more.set_expanded(False)

@@ -89,8 +89,44 @@ int main(int argc,char **argv)
     g_assert_true(dopen_pfs3_browse(m,alias,right));
     g_autoptr(GFile) right_dir = dopen_lister_get_current_dir(right);
     g_assert_true(g_file_equal(dir,right_dir));
+    /* Real unexpected mount loss: keep both listers on the stale pathname.
+     * A lazy unmount here is TEST ONLY, never used by the application. */
+    g_autofree char *fuse = g_find_program_in_path("fusermount3");
+    char *fault_argv[]={fuse,"-u","-z",(char *)g_file_peek_path(dir),NULL};
+    int status=0;
+    g_assert_true(g_spawn_sync(NULL,fault_argv,NULL,0,NULL,NULL,NULL,NULL,&status,&error));
+    g_assert_no_error(error);
+    g_assert_true(g_spawn_check_wait_status(status,&error));
+    g_assert_no_error(error);
+    g_assert_false(dopen_pfs3_check_file(dir,NULL));
+    g_assert_true(dopen_lister_is_read_only(left));
+    g_assert_true(dopen_lister_is_read_only(right));
+    g_autoptr(GFile) lost_target=g_file_get_child(dir,"LostFile");
+    for(int move=0;move<2;move++){
+        g_assert_cmpint(transfer_one_to_target(&ctx,dest,lost_target,move,TRUE,"Fault",
+                        &conflicts,undo,&error),==,TRANSFER_FAILED);
+        g_assert_nonnull(error);g_clear_error(&error);
+        g_assert_true(g_file_query_exists(dest,NULL));
+    }
+    g_autoptr(GFile) drawer=g_file_new_for_path("drawer");
+    g_autoptr(GFile) lost_drawer=g_file_get_child(dir,"LostDrawer");
+    g_assert_false(copy_tree_to(drawer,lost_drawer,G_FILE_COPY_NONE,&error));
+    g_clear_error(&error);
+    gboolean preserve=FALSE;
+    g_assert_false(move_tree_to(drawer,lost_drawer,&preserve,&error));
+    g_clear_error(&error);
+    g_assert_true(g_file_test("drawer/inside",G_FILE_TEST_IS_REGULAR));
+    struct stat backing;
+    g_assert_cmpint(g_stat(g_file_peek_path(dir),&backing),==,0);
+    g_assert_cmpuint(backing.st_mode&0777,==,0);
+    /* Inspect the disposable protected directory, then re-protect it. */
+    g_assert_cmpint(g_chmod(g_file_peek_path(dir),0700),==,0);
+    GDir *empty=g_dir_open(g_file_peek_path(dir),0,&error);
+    g_assert_no_error(error);g_assert_nonnull(empty);g_assert_null(g_dir_read_name(empty));g_dir_close(empty);
+    g_assert_cmpint(g_chmod(g_file_peek_path(dir),0000),==,0);
     g_assert_true(dopen_pfs3_unmount_all(m));
     g_assert_false(g_file_query_exists(dir,NULL));
+    g_print("PASS unexpected FUSE loss: both listers, copy/move and recursive copy/move refused; source intact and protected host directory empty\n");
     dopen_pfs3_manager_free(m);
     gtk_window_destroy(window);
     undo_entry_free(undo);
