@@ -16,6 +16,7 @@
  * worker threads only run the detached image tools, never GTK. */
 static GtkWidget *disk_holder;
 static DOpenOpenVolume open_volume;
+static DOpenShowLinux show_linux;
 static DOpenEjectVolume eject_volume;
 static gpointer host_data;
 static DOpenUseForGames use_for_games;
@@ -29,10 +30,18 @@ static gboolean (*collection_can_close)(void);
 
 static PyObject *host_open(PyObject *self, PyObject *args)
 {
-    const char *path; int part, write;
+    const char *path; int part, write, linux_open = 0;
     (void)self;
-    if (!PyArg_ParseTuple(args, "sip", &path, &part, &write)) return NULL;
-    open_volume(path, part, write != 0, host_data);
+    if (!PyArg_ParseTuple(args, "sip|p", &path, &part, &write, &linux_open)) return NULL;
+    open_volume(path, part, write != 0, linux_open != 0, host_data);
+    Py_RETURN_NONE;
+}
+static PyObject *host_show_linux(PyObject *self, PyObject *args)
+{
+    const char *path;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    show_linux(path, host_data);
     Py_RETURN_NONE;
 }
 static PyObject *host_eject(PyObject *self, PyObject *args)
@@ -57,6 +66,7 @@ static PyObject *host_mounted(PyObject *self,PyObject *args)
 }
 static PyMethodDef methods[] = {
     {"open_volume", host_open, METH_VARARGS, NULL},
+    {"show_mounted_linux", host_show_linux, METH_VARARGS, NULL},
     {"eject_volume", host_eject, METH_VARARGS, NULL},
     {"use_for_games",host_games,METH_VARARGS,NULL},
     {"files_mounted",host_mounted,METH_VARARGS,NULL},
@@ -68,10 +78,11 @@ static struct PyModuleDef host_module = {
 PyMODINIT_FUNC PyInit_dopen_host(void) { return PyModule_Create(&host_module); }
 
 void dopen_workspace_setup(GtkWindow *window, GtkWidget *holder,
-                           DOpenOpenVolume open, DOpenEjectVolume eject,DOpenUseForGames games,DOpenImageMounted mounted,gpointer data)
+                           DOpenOpenVolume open, DOpenShowLinux linux_show, DOpenEjectVolume eject,DOpenUseForGames games,DOpenImageMounted mounted,gpointer data)
 {
     disk_holder = holder;
     open_volume = open;
+    show_linux = linux_show;
     eject_volume = eject;
     host_data = data;
     use_for_games=games;files_mounted=mounted;

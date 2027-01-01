@@ -1,5 +1,12 @@
 ## 2.0.0~dev4 — PFS3AIO Revision '26 development qualification
 
+## 2.0-dev5 — PFS3AIO '26, Drive Manager
+
+- Continues the qualified dev4 backend pin and exact native handler bundle.
+- Simplifies opening selected/new HDF partitions with Open in DOpen and Open in Linux, each with read-only or read/write access. Existing mounts may be shown in the Linux file manager without a second mount.
+- Adds qualification for native Linux file-manager launch, read-only enforcement, write/readback and clean eject.
+- DOpus 4 shortcut/lister redesign remains separate work in progress.
+
 - Adopt the exact qualified AmiKit native handlers via LibPFS3 0.20.0-dev1; retain DOpen's private tool paths and earlier handler recognition.
 - Existing HDFs are not upgraded automatically. Keep independent backups and mutually exclusive emulator/Linux access.
 - Qualification of the integrated GTK4 workflow is required before use on valuable images.

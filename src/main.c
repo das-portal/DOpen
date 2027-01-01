@@ -1731,12 +1731,20 @@ workspace_changed(GObject *object, GParamSpec *spec, gpointer data)
 }
 
 static void
-disk_open_volume(const char *path, int index, gboolean writable, gpointer data)
+disk_open_volume(const char *path, int index, gboolean writable, gboolean linux_open, gpointer data)
 {
     AppState *state = data;
     g_autoptr(GFile) image = g_file_new_for_path(path);
-    if (dopen_pfs3_open_partition(state->pfs3,image,index,writable,state->active))
+    if (dopen_pfs3_open_partition(state->pfs3,image,index,writable,linux_open ? NULL : state->active) && !linux_open)
         gtk_stack_set_visible_child(GTK_STACK(state->pages),state->files_page);
+}
+
+static void
+disk_show_linux(const char *path, gpointer data)
+{
+    AppState *state = data;
+    g_autoptr(GFile) image = g_file_new_for_path(path);
+    dopen_pfs3_show_mounted_linux(state->pfs3,image);
 }
 
 static void
@@ -1890,7 +1898,7 @@ on_activate(GtkApplication *application, gpointer user_data)
     gtk_widget_set_margin_bottom(state->mount_status,3);
     gtk_box_append(GTK_BOX(shell),state->mount_status);
     gtk_window_set_child(GTK_WINDOW(window),shell);
-    dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_eject_volume,disk_use_for_games,disk_files_mounted,state);
+    dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_show_linux,disk_eject_volume,disk_use_for_games,disk_files_mounted,state);
 
     outer = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     state->outer_paned = outer;

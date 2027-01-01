@@ -4,6 +4,10 @@
 #include "../src/main.c"
 #undef main
 #include <Python.h>
+#include <glib/gstdio.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <unistd.h>
 
 static void drain_events(void) {
     while (g_main_context_pending(NULL)) g_main_context_iteration(NULL,FALSE);
@@ -13,9 +17,90 @@ static void run_python(const char *script) {
     g_assert_cmpint(PyRun_SimpleString(script),==,0);
     PyGILState_Release(gil);
 }
+/* A fake default Linux directory handler receives the actual mount path.
+ * The qualification harness isolates XDG config and data; do not change a
+ * real desktop's default file manager when manually running this test. */
+static char *wait_for_linux_folder(const char *capture) {
+    for(int i=0;i<500;i++){
+        drain_events();
+        char *path=NULL;
+        if(g_file_get_contents(capture,&path,NULL,NULL) && path && *path) {
+            g_strchomp(path);
+            if(g_file_test(path,G_FILE_TEST_IS_DIR)) return path;
+        }
+        g_free(path);
+        g_usleep(20000);
+    }
+    g_error("No live mounted directory delivered to Linux file manager");
+    return NULL;
+}
+static void test_external_linux(AppState *state, const char *image_path, const char *capture) {
+    g_autoptr(GFile) old=dopen_lister_get_current_dir(state->active);
+    g_autoptr(GFile) image=g_file_new_for_path(image_path);
+    /* Direct read-only open from Drive Manager, no lister navigation. */
+    g_unlink(capture);
+    run_python("d.view.open_volume(False, True)\n");
+    g_autofree char *ro=wait_for_linux_folder(capture);
+    g_assert_nonnull(strstr(ro,"pfs3-mounts"));
+    g_assert_true(gtk_stack_get_visible_child(GTK_STACK(state->pages))==state->disk_page);
+    g_autoptr(GFile) current=dopen_lister_get_current_dir(state->active);
+    g_assert_true(g_file_equal(old,current));
+    g_autofree char *target=g_build_filename(ro,"ExternalROTest",NULL);
+    errno=0;
+    int fd=g_open(target,O_CREAT|O_WRONLY,0600);
+    g_assert_cmpint(fd,==,-1);
+    /* Re-opening via Linux must use the same mount and preserve read-only. */
+    g_unlink(capture);
+    run_python("assert d.view.linux_show.get_sensitive()\n"
+               "assert not d.view.linux_write.get_sensitive()\n"
+               "d.view.show_mounted_linux()\n");
+    g_autofree char *same=wait_for_linux_folder(capture);
+    g_assert_cmpstr(same,==,ro);
+    g_assert_true(dopen_pfs3_eject_image(state->pfs3,image));
+    g_assert_false(g_file_test(ro,G_FILE_TEST_IS_DIR));
+    g_assert_true(dopen_disk_show(image_path));
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
+    /* The GUI warns before making the native mount writable. */
+    g_unlink(capture);
+    run_python("d.view.open_volume(True, True)\n"
+               "dialogs=d.Gtk.Window.get_toplevels()\n"
+               "dialog=next(dialogs.get_item(i) for i in range(dialogs.get_n_items()) "
+               "if isinstance(dialogs.get_item(i),d.Gtk.MessageDialog))\n"
+               "assert not d.dopen_host.files_mounted(str(d.view.image))\n"
+               "dialog.response(d.Gtk.ResponseType.NO)\n"
+               "assert not d.dopen_host.files_mounted(str(d.view.image))\n"
+               "d.view.open_volume(True, True)\n"
+               "dialog=next(dialogs.get_item(i) for i in range(dialogs.get_n_items()) "
+               "if isinstance(dialogs.get_item(i),d.Gtk.MessageDialog) and dialogs.get_item(i).get_visible())\n"
+               "dialog.response(d.Gtk.ResponseType.YES)\n");
+    g_autofree char *rw=wait_for_linux_folder(capture);
+    g_autofree char *writable=g_build_filename(rw,"ExternalLinuxTest",NULL);
+    fd=g_open(writable,O_WRONLY|O_CREAT|O_TRUNC,0600);
+    g_assert_cmpint(fd,>=,0);
+    g_assert_cmpint(write(fd,"external-linux",14),==,14);
+    g_assert_cmpint(close(fd),==,0);
+    g_assert_true(dopen_pfs3_eject_image(state->pfs3,image));
+    g_assert_false(g_file_test(rw,G_FILE_TEST_IS_DIR));
+    g_assert_true(dopen_disk_show(image_path));
+    for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
+    g_print("PASS native Linux read-only/write, confirm/cancel, shared mount and safe eject\n");
+}
 int main(int argc,char **argv) {
     g_assert_cmpint(argc,==,2);
     g_setenv("G_DEBUG","fatal-criticals",FALSE);
+    const char *capture=g_getenv("DOPEN_TEST_LINUX_CAPTURE");
+    if(capture) {
+        const char *config=g_getenv("XDG_CONFIG_HOME"), *data=g_getenv("XDG_DATA_HOME");
+        g_assert_nonnull(config);g_assert_nonnull(data);
+        const char *handler=g_getenv("DOPEN_TEST_LINUX_HANDLER");
+        g_assert_nonnull(handler);
+        g_autoptr(GError) error=NULL;
+        g_autoptr(GAppInfo) info=g_app_info_create_from_commandline(handler,"DOpen test file manager",
+            G_APP_INFO_CREATE_NONE,&error);
+        g_assert_no_error(error);g_assert_nonnull(info);
+        g_assert_true(g_app_info_set_as_default_for_type(info,"inode/directory",&error));
+        g_assert_no_error(error);
+    }
     g_autoptr(GtkApplication) app=gtk_application_new("org.dopen.integratedtest",G_APPLICATION_NON_UNIQUE);
     g_assert_true(g_application_register(G_APPLICATION(app),NULL,NULL));
     on_activate(app,NULL);
@@ -55,6 +140,14 @@ int main(int argc,char **argv) {
     g_assert_nonnull(before);
     g_assert_nonnull(strstr(g_file_peek_path(before),"pfs3-mounts"));
     g_assert_true(dopen_lister_is_read_only(state->active));
+    if(capture) {
+        g_unlink(capture);
+        g_autoptr(GFile) image=g_file_new_for_path(argv[1]);
+        dopen_pfs3_show_mounted_linux(state->pfs3,image);
+        g_autofree char *shared=wait_for_linux_folder(capture);
+        g_assert_cmpstr(shared,==,g_file_peek_path(before));
+        g_assert_true(dopen_lister_is_read_only(state->active));
+    }
     g_assert_true(dopen_pfs3_unmount_all(state->pfs3));
     gtk_stack_set_visible_child(GTK_STACK(state->pages),state->disk_page);
     drain_events();
@@ -68,12 +161,13 @@ int main(int argc,char **argv) {
         "d.view.image.chmod(0o444)\n"
         "d.view.refresh()\n");
     for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
-    run_python("assert not d.view.write.get_sensitive()\n"
+    run_python("assert not d.view.dopen_write.get_sensitive() and not d.view.linux_write.get_sensitive()\n"
         "assert d.view.rows[d.view.selected][0]=='2'\n"
         "d.view.image.chmod(0o644)\n"
         "d.view.refresh()\n");
     for(int i=0;i<300;i++){drain_events();g_usleep(10000);}
-    run_python("assert d.view.write.get_sensitive()\n"
+    if(capture) test_external_linux(state,argv[1],capture);
+    run_python("assert d.view.dopen_write.get_sensitive() and d.view.linux_write.get_sensitive()\n"
         "d.view.create()\n"
         "w=d.view.wizard\n"
         "w.path.set_text(str(d.view.image.parent/'wizard-unused.hdf'))\n"

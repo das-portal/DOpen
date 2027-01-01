@@ -10,8 +10,11 @@ Creation starts with one volume; add additional partitions if required.
 Capacity shortcuts select 4, 8, 16, 32 and 64 GiB total images.
 
 Disk inspection and validation are read-only. The selected partition opens
-in Files via DOpen's own FUSE manager, with read-only and explicit write
-options. The shared image locks and transaction journals are retained. A
+in Files via **Open in DOpen**, or the system's default file manager via
+**Open in Linux**. Both offer read-only and explicit read/write modes, and
+share DOpen's single FUSE mount manager. A previously mounted image can be
+shown in Linux without remounting or changing its access mode. Eject in
+DOpen when finished; close Linux file-manager windows and files first. The shared image locks and transaction journals are retained. A
 mounted image may need ejecting before the independent inspector can read it.
 No automatic full image backups are made. Close emulators and keep a
 user-created verified backup before writable access.

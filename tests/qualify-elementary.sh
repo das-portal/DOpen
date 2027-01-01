@@ -50,8 +50,18 @@ if [[ -n "${DOPEN_COLLECTION_SOURCE:-}" ]]; then
     export DOPEN_REQUIRE_COLLECTION=1
     export WHDGET_GUI_TEST="$scratch"
 fi
+# Capture the actual GIO launch in a test-only default directory application.
+# Never launch or change the real desktop file manager during qualification.
+export DOPEN_TEST_LINUX_CAPTURE="$scratch/linux mount path"
+export DOPEN_TEST_LINUX_HANDLER="$scratch/linux-handler"
+cat > "$DOPEN_TEST_LINUX_HANDLER" <<'SH'
+#!/bin/sh
+printf '%s' "$1" > "$DOPEN_TEST_LINUX_CAPTURE"
+SH
+chmod +x "$DOPEN_TEST_LINUX_HANDLER"
 timeout 90 xvfb-run -a -s '-screen 0 1280x720x24' dbus-run-session build/workspaces "$scratch/two.hdf"
 timeout 90 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session build/workspaces "$scratch/two.hdf"
+test "$("$upstream/pfs3rw" cat "$scratch/two.hdf" /ExternalLinuxTest --partition 2)" = external-linux
 "$upstream/pfs3tool" verify "$scratch/two.hdf" --partition 2
 bash tests/combined.sh "$upstream"
 # Real installed DOpen executable also starts with valid dependencies.

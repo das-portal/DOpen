@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=2.0.0~dev4+ubuntu24.04
+version=2.0.0~dev5+ubuntu24.04
 . /etc/os-release
 if [[ "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" != noble || "$(dpkg --print-architecture)" != amd64 ]]; then
   echo 'The 2.0 development package must be built on Ubuntu 24.04 amd64 (elementary OS 8 base).' >&2

@@ -35,6 +35,8 @@ typedef struct {
     char *helper_error;
     gboolean exited;
     gboolean ready;
+    gboolean linux_pending;
+    gboolean linux_opened;
     gboolean lost;
     int backing_fd;
     guint64 mount_id;
@@ -367,7 +369,7 @@ static gboolean unmount_one(PFS3Mount *mount)
         ami_drives_remove_temporary_mount(manager->drives, mount->mount_path);
         dopen_unregister_temporary_assign(mount->mount_path);
     } else if (mount->poll_id != 0) {
-        dopen_lister_set_status(mount->target, "Stopped opening PFS3 volume.");
+        if (mount->target) dopen_lister_set_status(mount->target, "Stopped opening PFS3 volume.");
         if (mount->second_target != NULL)
             dopen_lister_set_status(mount->second_target, "Stopped opening PFS3 volume.");
     }
@@ -402,6 +404,28 @@ static void on_drive_eject(const char *mount_path, gpointer user_data)
             return;
         }
     }
+}
+
+/* The directory is published only after the genuine FUSE mount is ready and
+ * the hidden Linux backing directory has been protected. Use the user's
+ * default directory handler, without creating a second filesystem mount. */
+static void launch_linux_folder(PFS3Mount *mount)
+{
+    g_autoptr(GError) error = NULL;
+    mount->linux_pending = FALSE;
+    if (!mount_live(mount)) {
+        show_error(mount->manager, "Mount disconnected", "Eject this volume before reopening it.");
+        return;
+    }
+    g_autoptr(GFile) folder = g_file_new_for_path(mount->mount_path);
+    g_autoptr(GAppInfo) app = g_app_info_get_default_for_type("inode/directory", FALSE);
+    GList files = { .data = folder };
+    if (!app || !g_app_info_launch(app, &files, NULL, &error)) {
+        show_error(mount->manager, "Could not open in Linux",
+                   error ? error->message : "No default Linux file manager is configured. The image remains mounted in DOpen; eject it when finished.");
+        return;
+    }
+    mount->linux_opened = TRUE;
 }
 
 static gboolean poll_mount_ready(gpointer user_data)
@@ -444,12 +468,15 @@ static gboolean poll_mount_ready(gpointer user_data)
             mount->mount_path, mount->image_path, mount->writable,
             on_drive_eject, manager);
         dopen_register_temporary_assign(mount->label, mount->mount_path);
-        dopen_lister_open_path(mount->target, mount->mount_path);
-        dopen_lister_set_status(mount->target, status);
+        if (mount->target) {
+            dopen_lister_open_path(mount->target, mount->mount_path);
+            dopen_lister_set_status(mount->target, status);
+        }
         if (mount->second_target != NULL) {
             dopen_lister_open_path(mount->second_target, mount->mount_path);
             dopen_lister_set_status(mount->second_target, status);
         }
+        if (mount->linux_pending) launch_linux_folder(mount);
         return G_SOURCE_CONTINUE;
     }
     if (mount->exited || mount->polls >= 36000) {
@@ -461,7 +488,7 @@ static gboolean poll_mount_ready(gpointer user_data)
         else if (strstr(message, "this volume requires read-only access") != NULL)
             message = "This PFS3 volume requires read-only access. Choose Read-only in Image Actions.";
         show_error(manager, "Could not mount PFS3 image", message);
-        dopen_lister_set_status(mount->target, "Could not mount PFS3 image.");
+        if (mount->target) dopen_lister_set_status(mount->target, "Could not mount PFS3 image.");
         if (mount->second_target != NULL)
             dopen_lister_set_status(mount->second_target, "Could not mount PFS3 image.");
         g_ptr_array_remove(manager->mounts, mount);
@@ -472,8 +499,14 @@ static gboolean poll_mount_ready(gpointer user_data)
 
 static void open_existing_mount(PFS3Mount *mount, DOpenLister *target)
 {
+    if (target == NULL) {
+        if (!mount->ready && mount->poll_id) mount->linux_pending = TRUE;
+        else launch_linux_folder(mount);
+        return;
+    }
     if (!mount->ready && mount->poll_id) {
-        if (target != mount->target) mount->second_target = target;
+        if (!mount->target) mount->target = target;
+        else if (target != mount->target) mount->second_target = target;
         dopen_lister_set_status(target, "Opening PFS3 volume…");
     } else if (mount_live(mount)) {
         dopen_lister_open_path(target, mount->mount_path);
@@ -525,6 +558,7 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
     mount->partition = partition->index;
     mount->writable = writable;
     mount->target = target;
+    mount->linux_pending = target == NULL;
     argv = g_ptr_array_new_with_free_func(g_free);
     g_ptr_array_add(argv, g_strdup(manager->helper));
     g_ptr_array_add(argv, g_strdup("--image")); g_ptr_array_add(argv, g_strdup(image_path));
@@ -552,7 +586,7 @@ static void begin_mount(DOpenPFS3Manager *manager, GFile *image,
     g_object_set_data(G_OBJECT(mount->process), "dopen-pfs3-mount", mount);
     g_subprocess_communicate_async(mount->process, NULL, NULL, helper_finished, NULL);
     g_ptr_array_add(manager->mounts, mount);
-    dopen_lister_set_status(target,
+    if (target) dopen_lister_set_status(target,
         writable ? "Opening PFS3 image writable…" : "Opening PFS3 image read-only…");
     mount->poll_id = g_timeout_add(100, poll_mount_ready, mount);
 }
@@ -722,6 +756,14 @@ gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *manager, GFile *image,
     return FALSE;
 }
 
+void dopen_pfs3_show_mounted_linux(DOpenPFS3Manager *manager, GFile *image)
+{
+    g_autofree char *path = g_file_get_path(image);
+    PFS3Mount *mount = path ? find_mount(manager,path) : NULL;
+    if (mount) open_existing_mount(mount,NULL);
+    else show_error(manager,"Image is not mounted","Refresh the Drive Manager and choose a partition.");
+}
+
 gboolean dopen_pfs3_has_image(DOpenPFS3Manager *manager,const char *path)
 {
     return manager && find_mount(manager,path) != NULL;
@@ -735,9 +777,10 @@ char *dopen_pfs3_mount_status(DOpenPFS3Manager *manager)
         PFS3Mount *m=g_ptr_array_index(manager->mounts,i);
         if(i) g_string_append(text,"  |  ");
         g_autofree char *name=g_path_get_basename(m->image_path);
-        g_string_append_printf(text,"Files: %s · %s · %s",name,m->label,
+        g_string_append_printf(text,"%s: %s · %s · %s",
+            (m->linux_opened || m->linux_pending) ? "Linux / Files" : "Files",name,m->label,
             !m->ready?"Opening":!mount_live(m)?"Disconnected — eject and check":
-            m->writable?"Read & write — Eject in Files":"Read-only — Eject in Files");
+            m->writable?"Read & write — Eject in DOpen":"Read-only — Eject in DOpen");
     }
     return g_string_free(text,FALSE);
 }

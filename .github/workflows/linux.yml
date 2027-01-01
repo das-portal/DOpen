@@ -56,6 +56,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev4-pfs3aio26-elementary-amd64
+          name: DOpen-2.0-dev5-pfs3aio26-elementary-amd64
           path: dist/
           if-no-files-found: error

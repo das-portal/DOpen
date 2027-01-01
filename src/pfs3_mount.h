@@ -30,8 +30,10 @@ gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager,
 void dopen_pfs3_show_image_actions(DOpenPFS3Manager *manager,
                                    DOpenLister *active);
 
-/* Used by Disk Manager. A requested partition is re-probed before opening. */
+/* Used by Disk Manager. A requested partition is re-probed before opening.
+ * NULL target opens the live mount in the default Linux file manager. */
 gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *, GFile *, int, gboolean, DOpenLister *);
+void dopen_pfs3_show_mounted_linux(DOpenPFS3Manager *, GFile *);
 gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *, GFile *);
 gboolean dopen_pfs3_has_image(DOpenPFS3Manager *,const char *);
 char *dopen_pfs3_mount_status(DOpenPFS3Manager *);

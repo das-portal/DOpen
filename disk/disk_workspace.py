@@ -90,12 +90,30 @@ class DiskWorkspace(Gtk.Box):
         self.detail = ui.lab('', wrap=True)
         self.append(self.detail)
         self.partition_buttons = ui.box(ui.H, 8)
-        self.browse = ui.btn('Browse read-only', lambda:self.open_volume(False))
-        self.write = ui.btn('Open for writing…', lambda:self.open_volume(True))
+        self.dopen_menu = Gtk.MenuButton(label='Open in DOpen')
+        self.dopen_pop = Gtk.Popover()
+        dopen_actions = ui.box(ui.V, 4, 8)
+        self.dopen_write = ui.btn('Read & write…', lambda:self.open_from_menu(False, True), 'flat')
+        self.dopen_read = ui.btn('Read-only', lambda:self.open_from_menu(False, False), 'flat')
+        for button in (self.dopen_write, self.dopen_read):
+            dopen_actions.append(button)
+        self.dopen_pop.set_child(dopen_actions)
+        self.dopen_menu.set_popover(self.dopen_pop)
+        self.linux_menu = Gtk.MenuButton(label='Open in Linux')
+        self.linux_pop = Gtk.Popover()
+        linux_actions = ui.box(ui.V, 4, 8)
+        self.linux_read = ui.btn('Read-only', lambda:self.open_from_menu(True, False), 'flat')
+        self.linux_write = ui.btn('Read & write…', lambda:self.open_from_menu(True, True), 'flat')
+        self.linux_show = ui.btn('Show mounted partition', self.show_mounted_linux, 'flat')
+        for button in (self.linux_read, self.linux_write, self.linux_show):
+            linux_actions.append(button)
+        self.linux_pop.set_child(linux_actions)
+        self.linux_menu.set_popover(self.linux_pop)
+        self.linux_pop.connect('show', lambda *_:self.controls())
         self.check = ui.btn('Check partition', self.verify)
         self.games = ui.btn('Use for games & demos…', self.use_for_games)
         self.eject = ui.btn('Eject image', self.eject_image)
-        for w in (self.browse,self.write,self.check,self.games,self.eject):
+        for w in (self.dopen_menu,self.linux_menu,self.check,self.games,self.eject):
             self.partition_buttons.append(w)
         self.append(self.partition_buttons)
         self.append(Gtk.Separator())
@@ -137,10 +155,16 @@ class DiskWorkspace(Gtk.Box):
         available = bool(self.rows) and not self.busy
         mounted = self.image is not None and dopen_host.files_mounted(str(self.image))
         available = available and not mounted
-        for button in (self.browse,self.check): button.set_sensitive(available)
+        for button in (self.dopen_menu,self.dopen_read,self.linux_read,self.check):
+            button.set_sensitive(available)
         writable = available and self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK)
-        self.games.set_sensitive(writable)
-        self.write.set_sensitive(writable)
+        for button in (self.games,self.dopen_write,self.linux_write):
+            button.set_sensitive(writable)
+        self.linux_menu.set_sensitive(available or (mounted and not self.busy))
+        self.linux_show.set_visible(mounted)
+        self.linux_show.set_sensitive(mounted and not self.busy)
+        for button in (self.linux_read,self.linux_write):
+            button.set_visible(not mounted)
         self.eject.set_sensitive(mounted and not self.busy)
         self.new_button.set_sensitive(not self.busy)
         self.open_button.set_sensitive(not self.busy)
@@ -216,7 +240,7 @@ class DiskWorkspace(Gtk.Box):
         self.capacity.set_text(str(p))
         self.detail.set_text('')
         if dopen_host.files_mounted(str(p)):
-            self.capacity.set_text('Drive open in Files — eject to refresh usage and partition details.')
+            self.capacity.set_text('Drive mounted by DOpen — eject to refresh usage and partition details.')
             self.status.set_text('Eject the image before changing partitions or using it for games and demos.')
             self.controls()
             return
@@ -245,14 +269,30 @@ class DiskWorkspace(Gtk.Box):
         self.detail.set_text(f'{name}:  •  {profile}  •  {ui.sizes(cap-free,cap)} used (including reserved)  •  {ui.sizes(free,cap)} available')
         self.controls()
 
-    def open_volume(self, write):
-        if self.busy or not self.rows or (write and not self.write.get_sensitive()): return
+    def open_from_menu(self, linux, write):
+        (self.linux_pop if linux else self.dopen_pop).popdown()
+        self.open_volume(write, linux)
+
+    def show_mounted_linux(self):
+        self.linux_pop.popdown()
+        if self.image and not self.busy and dopen_host.files_mounted(str(self.image)):
+            dopen_host.show_mounted_linux(str(self.image))
+
+    def open_volume(self, write, linux=False):
+        self.controls()
+        control = (self.linux_write if write else self.linux_read) if linux else (
+            self.dopen_write if write else self.dopen_read)
+        if self.busy or not self.rows or not control.get_sensitive(): return
         idx = self.rows[self.selected][0]
         image = str(self.image)
-        action = lambda:dopen_host.open_volume(image, -1 if idx=='raw' else int(idx), write)
+        def action():
+            dopen_host.open_volume(image, -1 if idx=='raw' else int(idx), write, linux)
+            self.controls()
         if write:
-            ui.confirm(self.owner,'Open for writing','Eject the image from emulators and other tools first. '
-                       'Keep your own verified backup. DOpen uses transaction recovery, with no automatic full-image backup. Continue?',action)
+            ui.confirm(self.owner,'Open in Linux with write access' if linux else 'Open in DOpen with write access',
+                       'Eject the image from emulators and other tools first. '
+                       'Keep your own verified backup. DOpen uses transaction recovery, with no automatic full-image backup. '
+                       'Eject in DOpen when finished. Continue?',action)
         else: action()
 
     def use_for_games(self):
