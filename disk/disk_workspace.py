@@ -5,7 +5,7 @@ from pathlib import Path
 import threading
 import hdf
 import toolbox_gtk as ui
-from gi.repository import Gtk, GLib, Gio
+from gi.repository import Gtk, GLib, Gio, Gdk
 import dopen_host
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,8 @@ class DiskWorkspace(Gtk.Box):
         self.owner, self.image, self.rows = owner, None, []
         self.selected, self.busy, self.wizard, self._chooser = 0, False, None, None
         self.settings = ui.Settings()
+        backup = self.settings.data.get('backup')
+        self.backup = Path(backup) if isinstance(backup,str) and backup else Path.home()/'AmiDisk Backups'
         self.recent = Gtk.MenuButton(label='Recent images')
         self.recent_pop = Gtk.Popover()
         self.recent_list = ui.box(ui.V, 3, 8)
@@ -64,7 +66,14 @@ class DiskWorkspace(Gtk.Box):
         self.new_button = ui.btn('Create Amiga drive…', self.create, 'suggested-action')
         self.open_button = ui.btn('Open HDF…', self.choose)
         self.refresh_button = ui.btn('Refresh', self.refresh)
-        for button in (self.new_button, self.open_button, self.recent, self.refresh_button):
+        self.backups_button = Gtk.MenuButton(label='Backups')
+        backup_menu = Gtk.Popover()
+        backup_actions = ui.box(ui.V, 4, 8)
+        backup_actions.append(ui.btn('Open backup folder',lambda:(backup_menu.popdown(),self.open_backups()),'flat'))
+        backup_actions.append(ui.btn('Choose backup folder…',lambda:(backup_menu.popdown(),self.choose_backup()),'flat'))
+        backup_menu.set_child(backup_actions)
+        self.backups_button.set_popover(backup_menu)
+        for button in (self.new_button, self.open_button, self.recent, self.refresh_button,self.backups_button):
             bar.append(button)
         self.append(bar)
         self.name = ui.lab('No disk image selected', 'title-2', True)
@@ -95,7 +104,32 @@ class DiskWorkspace(Gtk.Box):
         self.append(ui.expand(ui.box(), False))
         self.status = ui.lab('', wrap=True)
         self.append(self.status)
+        target = Gtk.DropTarget.new(Gdk.FileList.__gtype__, Gdk.DragAction.COPY)
+        target.connect('drop', self.drop_image)
+        self.add_controller(target)
         self.controls()
+
+    def drop_image(self, target, value, x, y):
+        if self.busy or self.wizard: return False
+        files = value.get_files()
+        if len(files)!=1: return False
+        path=files[0].get_path()
+        if not path: return False
+        self.load(path)
+        return True
+
+    def open_backups(self):
+        try:
+            self.backup.mkdir(mode=0o700,parents=True,exist_ok=True)
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(str(self.backup)).get_uri(),None)
+        except (OSError, GLib.Error) as exc:
+            ui.warning(self.owner,'Backup folder',str(exc))
+
+    def choose_backup(self):
+        def chosen(paths):
+            self.backup=paths[0]
+            self.settings.save(backup=str(self.backup))
+        ui.choose_paths(self.owner,'Choose backup folder',Gtk.FileChooserAction.SELECT_FOLDER,chosen,initial=self.backup)
 
     def controls(self):
         available = bool(self.rows) and not self.busy
@@ -105,6 +139,7 @@ class DiskWorkspace(Gtk.Box):
         self.new_button.set_sensitive(not self.busy)
         self.open_button.set_sensitive(not self.busy)
         self.recent.set_sensitive(not self.busy)
+        self.backups_button.set_sensitive(not self.busy)
         self.refresh_button.set_sensitive(self.image is not None and not self.busy)
         self.tiles.set_sensitive(not self.busy)
 
