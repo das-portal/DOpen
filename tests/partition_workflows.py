@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drive.hdf.create(img,[("Games",64,False)] if raw else [("System",32,True),("Games",64,False)],
                          raw=raw,profile=drive.hdf.CLASSIC if raw else profile)
         part="raw" if raw else "2"
-        opts=["--raw"] if raw else ["--partition",part]
+        opts=[] if raw else ["--partition",part]
         assert part in [row[0] for row in drive.partition_options(img)]
         assert drive.verify_image(img,partition=part)==part
         original=region(img,0,33*1024**2)
