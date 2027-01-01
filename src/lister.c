@@ -1574,6 +1574,7 @@ dopen_lister_new(const char *title,
     self->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(self->root, "dopen-compact");
     gtk_widget_set_focusable(self->root,TRUE);
+    gtk_widget_set_size_request(self->root,-1,170);
     gtk_widget_set_hexpand(self->root, TRUE);
     gtk_widget_set_vexpand(self->root, TRUE);
     gtk_widget_set_margin_start(self->root, 6);

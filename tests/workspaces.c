@@ -190,9 +190,18 @@ int main(int argc,char **argv) {
         GtkWidget *root=gtk_widget_get_first_child(state->collection_page);
         g_assert_true(gtk_widget_has_css_class(root,"whd-scope"));
     }
+    DOpenLister *original=state->active;
+    g_assert_false(workflow_key(NULL,GDK_KEY_space,0,0,state));
+    g_assert_true(state->active==original);
     gtk_stack_set_visible_child(GTK_STACK(state->pages),state->files_page);
     drain_events();
-    g_assert_cmpint(gtk_event_controller_get_propagation_phase(state->file_shortcuts),==,GTK_PHASE_BUBBLE);
+    g_assert_cmpint(gtk_event_controller_get_propagation_phase(state->file_shortcuts),==,GTK_PHASE_CAPTURE);
+    g_assert_true(gtk_widget_grab_focus(dopen_lister_get_widget(original)));
+    drain_events();
+    g_assert_true(workflow_key(NULL,GDK_KEY_space,0,0,state));
+    g_assert_true(state->active!=original);
+    g_assert_true(workflow_key(NULL,GDK_KEY_space,0,0,state));
+    g_assert_true(state->active==original);
     g_assert_true(dopen_disk_can_close());
     g_print("PASS actual embedded GTK workspace, two-partition inspection, read-only second partition mount/eject, page guard and collection page\n");
     /* Let process teardown release all app-owned widgets; no live image remains. */

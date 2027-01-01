@@ -1081,6 +1081,7 @@ on_activate(GtkApplication *application, gpointer user_data)
     root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     state->pages = gtk_stack_new();
     gtk_widget_set_vexpand(state->pages,TRUE);
+    gtk_widget_set_size_request(state->pages,-1,410);
     state->files_page = root;
     state->disk_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     state->collection_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
@@ -1106,6 +1107,7 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     outer = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     state->outer_paned = outer;
+    gtk_widget_set_size_request(outer,-1,180);
     gtk_widget_set_vexpand(outer, TRUE);
     gtk_widget_set_hexpand(outer, TRUE);
     gtk_paned_set_position(GTK_PANED(outer), drive_width);
@@ -1170,6 +1172,7 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     listers = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     state->listers_paned=listers;
+    gtk_widget_set_size_request(listers,-1,170);
     gtk_paned_set_shrink_start_child(GTK_PANED(listers),TRUE);
     gtk_paned_set_shrink_end_child(GTK_PANED(listers),TRUE);
     gtk_paned_set_position(GTK_PANED(listers), 565);
