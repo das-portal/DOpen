@@ -7,6 +7,7 @@
 #include "lister.h"
 #include "operations.h"
 #include "pfs3_mount.h"
+#include "workspace.h"
 
 typedef struct {
     DOpenLister *left;
@@ -14,6 +15,8 @@ typedef struct {
     DOpenLister *active;
     GtkWidget *window;
     GtkWidget *outer_paned;
+    GtkWidget *pages, *files_page, *disk_page, *collection_page;
+    GtkEventController *file_shortcuts;
     GtkWidget *settings_popover;
     GtkCssProvider *text_css_provider;
     double text_scale;
@@ -301,6 +304,8 @@ on_window_close_request(GtkWindow *window, gpointer user_data)
     AppState *state = user_data;
     (void)window;
 
+    if (!dopen_disk_can_close() || !dopen_collection_can_close())
+        return TRUE;
     if (!dopen_pfs3_unmount_all(state->pfs3))
         return TRUE;
     save_window_state(state);
@@ -1631,6 +1636,7 @@ install_shortcuts(AppState *state)
     add_command_shortcut(controller, GDK_KEY_t, ctrl | shift, "testarc", state);
     add_command_shortcut(controller, GDK_KEY_i, ctrl | shift, "listarc", state);
 
+    state->file_shortcuts = event_controller;
     gtk_widget_add_controller(state->window, event_controller);
 }
 
@@ -1703,8 +1709,60 @@ on_listers_drop(GtkDropTarget *target, const GValue *value,
 }
 
 static void
+workspace_changed(GObject *object, GParamSpec *spec, gpointer data)
+{
+    AppState *state = data;
+    (void)object; (void)spec;
+    GtkWidget *selected = gtk_stack_get_visible_child(GTK_STACK(state->pages));
+    if (state->file_shortcuts)
+        gtk_event_controller_set_propagation_phase(state->file_shortcuts,
+            selected == state->files_page ? GTK_PHASE_BUBBLE : GTK_PHASE_NONE);
+    if (selected == state->disk_page)
+        dopen_disk_show(NULL);
+    else if (selected == state->collection_page &&
+             !gtk_widget_get_first_child(state->collection_page)) {
+        GtkWidget *child = dopen_collection_create(GTK_WINDOW(state->window));
+        gtk_widget_set_vexpand(child,TRUE);
+        gtk_box_append(GTK_BOX(state->collection_page),child);
+    }
+}
+
+static void
+disk_open_volume(const char *path, int index, gboolean writable, gpointer data)
+{
+    AppState *state = data;
+    g_autoptr(GFile) image = g_file_new_for_path(path);
+    if (dopen_pfs3_open_partition(state->pfs3,image,index,writable,state->active))
+        gtk_stack_set_visible_child(GTK_STACK(state->pages),state->files_page);
+}
+
+static void
+disk_eject_volume(const char *path, gpointer data)
+{
+    AppState *state = data;
+    g_autoptr(GFile) image = g_file_new_for_path(path);
+    if (dopen_pfs3_eject_image(state->pfs3,image)) dopen_disk_show(path);
+}
+
+static void
+manage_disk_clicked(GtkButton *button, gpointer data)
+{
+    AppState *state = data;
+    (void)button;
+    g_autoptr(GPtrArray) selection = dopen_lister_get_selected_files(state->active);
+    gtk_stack_set_visible_child(GTK_STACK(state->pages),state->disk_page);
+    if (selection && selection->len == 1) {
+        GFile *file = g_ptr_array_index(selection,0);
+        g_autofree char *path = g_file_get_path(file);
+        if (path && dopen_pfs3_is_image(file)) dopen_disk_show(path);
+    }
+}
+
+static void
 on_activate(GtkApplication *application, gpointer user_data)
 {
+    GtkWindow *existing = gtk_application_get_active_window(application);
+    if (existing) { gtk_window_present(existing); return; }
     AppState *state = g_new0(AppState, 1);
     guint appearance;
     double text_scale;
@@ -1745,7 +1803,7 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     window = gtk_application_window_new(application);
     state->window = window;
-    gtk_window_set_title(GTK_WINDOW(window), "Directory Open 1.0.2");
+    gtk_window_set_title(GTK_WINDOW(window), "DOpen 2.0");
     gtk_widget_add_css_class(window, "dopen-window");
     gtk_window_set_default_size(GTK_WINDOW(window), window_width, window_height);
     g_object_set_data_full(G_OBJECT(window),
@@ -1758,7 +1816,7 @@ on_activate(GtkApplication *application, gpointer user_data)
                      state);
 
     header = gtk_header_bar_new();
-    title = gtk_label_new("Directory Open 1.0.2");
+    title = gtk_label_new("DOpen 2.0");
     gtk_widget_add_css_class(title, "title");
     gtk_widget_set_margin_top(title, 4);
     gtk_widget_set_margin_bottom(title, 4);
@@ -1778,7 +1836,19 @@ on_activate(GtkApplication *application, gpointer user_data)
     gtk_window_set_titlebar(GTK_WINDOW(window), header);
 
     root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_window_set_child(GTK_WINDOW(window), root);
+    state->pages = gtk_stack_new();
+    gtk_widget_set_vexpand(state->pages,TRUE);
+    state->files_page = root;
+    state->disk_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    state->collection_page = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_stack_add_titled(GTK_STACK(state->pages),root,"files","Files");
+    gtk_stack_add_titled(GTK_STACK(state->pages),state->disk_page,"disks","Disk Manager");
+    gtk_stack_add_titled(GTK_STACK(state->pages),state->collection_page,"whdget","WHDGet");
+    GtkWidget *switcher = gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher),GTK_STACK(state->pages));
+    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header),switcher);
+    gtk_window_set_child(GTK_WINDOW(window),state->pages);
+    dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_eject_volume,state);
 
     outer = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     state->outer_paned = outer;
@@ -1862,9 +1932,17 @@ on_activate(GtkApplication *application, gpointer user_data)
     }
     gtk_paned_set_end_child(GTK_PANED(outer), listers);
 
+    GtkWidget *disk_button = gtk_button_new_with_label("Manage selected HDF…");
+    gtk_widget_set_tooltip_text(disk_button,"Open Disk Manager for the selected image, or create a new drive");
+    gtk_widget_set_halign(disk_button,GTK_ALIGN_START);
+    gtk_widget_set_margin_start(disk_button,8);
+    gtk_widget_set_margin_top(disk_button,4);
+    g_signal_connect(disk_button,"clicked",G_CALLBACK(manage_disk_clicked),state);
+    gtk_box_append(GTK_BOX(root),disk_button);
     gtk_box_append(GTK_BOX(root), make_command_bank(state));
     install_bank_modifier_controller(state);
     install_shortcuts(state);
+    g_signal_connect(state->pages,"notify::visible-child",G_CALLBACK(workspace_changed),state);
     if (start_maximized)
         gtk_window_maximize(GTK_WINDOW(window));
     gtk_window_present(GTK_WINDOW(window));

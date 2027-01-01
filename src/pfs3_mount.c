@@ -618,6 +618,56 @@ gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager, GFile *image,
     return TRUE;
 }
 
+gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *manager, GFile *image,
+                                  int index, gboolean writable, DOpenLister *target)
+{
+    g_autofree char *path = g_file_get_path(image);
+    g_autofree char *lower = path ? g_ascii_strdown(path,-1) : NULL;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GPtrArray) parts = NULL;
+    if (!path || (writable && (g_str_has_suffix(lower, ".bak") || g_access(path,W_OK)!=0))) {
+        show_error(manager, "Cannot open image", "Choose a local writable image, or open read-only.");
+        return FALSE;
+    }
+    PFS3Mount *existing = find_mount(manager,path);
+    if (existing) {
+        if (existing->partition == index && existing->writable == writable) {
+            open_existing_mount(existing,target);
+            return TRUE;
+        }
+        show_error(manager,"Image already open","Eject the image before changing partition or access mode.");
+        return FALSE;
+    }
+    parts = probe_image(manager,image,&error);
+    if (!parts) {
+        show_error(manager,"Cannot inspect image",error->message);
+        return FALSE;
+    }
+    for (guint i=0;i<parts->len;i++) {
+        PFS3Partition *part = g_ptr_array_index(parts,i);
+        if (part->index==index) {
+            begin_mount(manager,image,part,writable,target);
+            return TRUE;
+        }
+    }
+    show_error(manager,"Partition not found","Refresh the image and select a supported partition.");
+    return FALSE;
+}
+
+gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *manager, GFile *image)
+{
+    g_autofree char *path = g_file_get_path(image);
+    if (!path) return FALSE;
+    PFS3Mount *mount = find_mount(manager,path);
+    if (!mount) {
+        show_error(manager,"Image is not open in DOpen","If another tool or emulator has it open, close it there.");
+        return FALSE;
+    }
+    if (!unmount_one(mount)) return FALSE;
+    g_ptr_array_remove(manager->mounts,mount);
+    return TRUE;
+}
+
 void dopen_pfs3_show_image_actions(DOpenPFS3Manager *manager,
                                    DOpenLister *active)
 {

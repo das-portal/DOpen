@@ -1,72 +1,23 @@
-name: DOpen Linux
-on: [push, workflow_dispatch]
+name: DOpen 2.0 elementary qualification
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  package:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {runner: ubuntu-24.04, image: 'ubuntu:24.04', target: elementary-x64}
-          - {runner: ubuntu-24.04-arm, image: 'debian:trixie', target: debian13-arm64}
-          - {runner: ubuntu-24.04, image: 'debian:trixie', target: debian13-amd64}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build and install
-        run: |
-          docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/src" -w /src "${{ matrix.image }}" bash -ec '
-            apt-get update
-            apt-get install -y --no-install-recommends build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config fuse3 python3 xvfb xauth dbus-x11
-            bash package-deb.sh
-            dpkg -i dist/*.deb
-            dopen-pfs3fs --version | grep 0.19.0-dev1
-            python3 -m py_compile /usr/bin/dopen-icon-helper
-            timeout 6 xvfb-run -a dbus-run-session dopen || test $? = 124
-            cd dist && sha256sum *.deb > SHA256SUMS
-          '
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dopen-1.0.2-dev4-${{ matrix.target }}
-          path: dist/
-  mounted:
+  elementary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
           repository: das-portal/LibPFS3
-          ref: 013535b74a48656fb3b0a0277fd95b6938e922ed
+          ref: 60e9440c33468e4c705920af7bd20125000b5108
           path: upstream
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libfuse3-dev fuse3 meson xvfb xauth
-      - run: |
-          bash build.sh
-          make -C upstream -j2 pfs3rw pfs3tool extras/pfs3check-0.15.0/build/pfs3check
-          cp build/dopen-pfs3fs upstream/fusepfs3
-          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
-          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
-          timeout 60 xvfb-run -a dbus-run-session build/operations-regression
-          test "$(git -C upstream rev-parse HEAD)" = 013535b74a48656fb3b0a0277fd95b6938e922ed
-          for f in pfs3.c pfs3_write.c pfs3_transaction.c pfs3.h pfs3_internal.h; do cmp "vendor/libpfs3/$f" "upstream/src/$f"; done
-          cmp src/pfs3fs.c upstream/src/fusepfs3.c
-          export XDG_CONFIG_HOME="$(mktemp -d)"
-          for profile in CLASSIC LARGE_FILE INDEXED INDEXED_LARGE_FILE; do
-            export XDG_DATA_HOME="$(mktemp -d)"
-            image="profile-${profile}.hdf"
-            python3 -c "import upstream.gui.hdf as h; h.create('$image', [('Work',64,False)], profile=h.$profile)"
-            timeout 90 xvfb-run -a dbus-run-session build/integration "$PWD/$image"
-            test "$(upstream/pfs3rw cat "$image" /DOpenTest)" = original
-            test -f "$image.pfs3-undo"
-            test ! -s "$image.pfs3-undo"
-            upstream/pfs3tool verify "$image" --partition 1
-            upstream/extras/pfs3check-0.15.0/build/pfs3check --partition 1 "$image"
-            test -z "$(find "$XDG_DATA_HOME" -type f -name '*.bak' -print -quit)"
-            test ! -d "$XDG_DATA_HOME/dopen/hdf-backups"
-          done
-          bash test-writable-mount-low-stack.sh profile-CLASSIC.hdf 1
-          python3 upstream/tests/mounted_regression.py
-          python3 upstream/tests/indexed_mounted.py
+      - run: sudo apt-get update && sudo apt-get install -y build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config fuse3 python3-dev python3-gi python3-gi-cairo gir1.2-gtk-4.0 xvfb xauth dbus-x11
+      - run: bash tests/qualify-elementary.sh "$PWD/upstream"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dopen-2.0-dev1-elementary-files-disk
+          path: dist/

@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Directory Open
+Name=DOpen
 GenericName=Dual-pane File Manager
-Comment=Fast GTK4 dual-pane file manager with writable PFS3 HDF support
+Comment=Files, Amiga disk images and WHDLoad collections
 Exec=dopen
 TryExec=dopen
 Icon=dopen

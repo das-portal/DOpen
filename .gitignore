@@ -1,0 +1,6 @@
+/build/
+/dist/
+/package-root/
+/upstream/
+__pycache__/
+*.pyc

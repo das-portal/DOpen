@@ -1,0 +1,235 @@
+"""DOpen's disk-management workspace. Use the existing verified creator and
+read-only probes. File browsing and eject go through DOpen's mount manager."""
+import os
+from pathlib import Path
+import threading
+import hdf
+import toolbox_gtk as ui
+from gi.repository import Gtk, GLib, Gio
+import dopen_host
+
+HERE = Path(__file__).resolve().parent
+hdf.BIN = HERE
+hdf.CHECK = HERE / 'pfs3check'
+view = None
+
+def locate(root, name):
+    if root.get_name() == name:
+        return root
+    child = root.get_first_child()
+    while child:
+        found = locate(child, name)
+        if found:
+            return found
+        child = child.get_next_sibling()
+    return None
+
+def partitions(path):
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('Choose a regular HDF file.')
+    rows = []
+    for line in hdf.run(HERE / 'dopen-pfs3fs', '--probe', path).splitlines():
+        idx, dev, _, size = line.split('\t')
+        opts = ['--raw'] if idx == 'raw' else ['--partition', idx]
+        text = hdf.run(hdf.BIN / 'pfs3tool', 'info', path, *opts)
+        values = dict(x.split(':', 1) for x in text.splitlines() if ':' in x)
+        block = int(values['Filesystem block'].split()[0])
+        capacity = int(values['Volume logical blocks'].split()[0]) * block
+        free = min(capacity, max(0, int(values['Free blocks']) -
+                  int(values['Always-free reserve'])) * block)
+        options = values['Options']
+        profile = ('Indexed PFS3' + (' + large files' if 'LARGEFILE' in options else '')
+                   if 'INDEXING' in options else 'Large-file PFS2' if 'LARGEFILE' in options
+                   else values['Root disk type'].strip().split()[0])
+        rows.append((idx, dev, values['Volume name'].strip(), capacity, free, profile))
+    if not rows:
+        raise ValueError('No supported PFS volumes.')
+    return rows, path.stat()
+
+class DiskWorkspace(Gtk.Box):
+    def __init__(self, owner):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.owner, self.image, self.rows = owner, None, []
+        self.selected, self.busy, self.wizard, self._chooser = 0, False, None, None
+        self.settings = ui.Settings()
+        self.recent = Gtk.MenuButton(label='Recent images')
+        self.recent_pop = Gtk.Popover()
+        self.recent_list = ui.box(ui.V, 3, 8)
+        self.recent_pop.set_child(self.recent_list)
+        self.recent.set_popover(self.recent_pop)
+        self.recent_pop.connect('show', lambda *_: self.history())
+        for side in ('top','bottom','start','end'):
+            getattr(self, 'set_margin_'+side)(16)
+        bar = ui.box(ui.H, 8)
+        self.new_button = ui.btn('Create Amiga drive…', self.create, 'suggested-action')
+        self.open_button = ui.btn('Open HDF…', self.choose)
+        self.refresh_button = ui.btn('Refresh', self.refresh)
+        for button in (self.new_button, self.open_button, self.recent, self.refresh_button):
+            bar.append(button)
+        self.append(bar)
+        self.name = ui.lab('No disk image selected', 'title-2', True)
+        self.name.set_selectable(True)
+        self.append(self.name)
+        self.capacity = ui.lab('Create a new drive or open an existing HDF.', 'dim-label', True)
+        self.append(self.capacity)
+        self.tiles = ui.box(ui.H, 6)
+        tile_scroll = Gtk.ScrolledWindow()
+        tile_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        tile_scroll.set_child(self.tiles)
+        self.append(tile_scroll)
+        self.detail = ui.lab('', wrap=True)
+        self.append(self.detail)
+        self.partition_buttons = ui.box(ui.H, 8)
+        self.browse = ui.btn('Browse read-only', lambda:self.open_volume(False))
+        self.write = ui.btn('Open for writing…', lambda:self.open_volume(True))
+        self.check = ui.btn('Check partition', self.verify)
+        self.eject = ui.btn('Eject image', self.eject_image)
+        for w in (self.browse,self.write,self.check,self.eject):
+            self.partition_buttons.append(w)
+        self.append(self.partition_buttons)
+        self.append(Gtk.Separator())
+        self.append(ui.lab('Resize or repartition existing images', 'heading'))
+        self.append(ui.lab('The current LibPFS3 backend cannot resize existing HDFs or populated PFS partitions. '
+                           'Create a new image with the required capacity and copy files in DOpen. '
+                           'The original is left unchanged. Boot and metadata compatibility must be checked separately.', 'dim-label', True))
+        self.append(ui.expand(ui.box(), False))
+        self.status = ui.lab('', wrap=True)
+        self.append(self.status)
+        self.controls()
+
+    def controls(self):
+        available = bool(self.rows) and not self.busy
+        for button in (self.browse,self.write,self.check): button.set_sensitive(available)
+        self.eject.set_sensitive(self.image is not None and not self.busy)
+        if available and self.image.suffix.lower()==".bak": self.write.set_sensitive(False)
+        self.new_button.set_sensitive(not self.busy)
+        self.open_button.set_sensitive(not self.busy)
+        self.recent.set_sensitive(not self.busy)
+        self.refresh_button.set_sensitive(self.image is not None and not self.busy)
+        self.tiles.set_sensitive(not self.busy)
+
+    def history(self):
+        ui.clear(self.recent_list)
+        paths = self.settings.data.get('recent', [])
+        if not isinstance(paths, list): paths = []
+        valid = []
+        for path in paths[:15]:
+            try:
+                p = Path(path)
+                if p.is_file() and not p.is_symlink():
+                    valid.append(str(p))
+                    button = ui.btn(p.name+' — '+str(p.parent), lambda p=p:self.open_recent(p),'flat')
+                    self.recent_list.append(button)
+            except (TypeError, OSError, ValueError): pass
+        if not valid: self.recent_list.append(ui.lab('No recent images','dim-label'))
+
+    def open_recent(self, path):
+        self.recent_pop.popdown()
+        self.load(path)
+
+    def choose(self):
+        ui.choose_paths(self.owner, 'Open existing HDF', Gtk.FileChooserAction.OPEN,
+                        lambda paths:self.load(paths[0]), images=True)
+
+    def create(self):
+        if self.busy or self.wizard: return
+        self.wizard = ui.Wizard(self.owner, self.load)
+        self.wizard.set_destroy_with_parent(True)
+        self.wizard.connect('close-request', self.wizard_close)
+        self.wizard.present()
+
+    def wizard_close(self, wizard):
+        if wizard.busy: return True
+        self.wizard = None
+        return False
+
+    def run(self, message, work, done):
+        if self.busy: return
+        self.busy = True
+        self.status.set_text(message)
+        self.controls()
+        def finish(result, error):
+            self.busy = False
+            self.controls()
+            if error:
+                self.status.set_text('Operation stopped — '+error)
+            else:
+                self.status.set_text('')
+                done(result)
+            return GLib.SOURCE_REMOVE
+        def worker():
+            try: result, error = work(), None
+            except Exception as exc: result, error = None, str(exc) or repr(exc)
+            GLib.idle_add(finish, result, error)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def load(self, path):
+        if self.busy: return
+        p = Path(path).absolute()
+        self.image = p
+        self.rows = []
+        ui.clear(self.tiles)
+        self.name.set_text(p.name)
+        self.capacity.set_text(str(p))
+        self.detail.set_text('')
+        self.run('Inspecting disk…', lambda:partitions(p), self.loaded)
+
+    def loaded(self, result):
+        self.rows, stat = result
+        self.capacity.set_text(f'{ui.sizes(stat.st_size)} virtual capacity   •   {ui.sizes(stat.st_blocks*512)} allocated on Linux')
+        previous = self.settings.data.get('recent', [])
+        if not isinstance(previous, list): previous = []
+        self.settings.save(recent=([str(self.image)]+[p for p in previous if p!=str(self.image)])[:15])
+        self.select(0)
+        self.controls()
+
+    def refresh(self):
+        if self.image: self.load(self.image)
+
+    def select(self, i):
+        self.selected = i
+        ui.clear(self.tiles)
+        for k,(idx,dev,name,cap,free,profile) in enumerate(self.rows):
+            tile = ui.UsageTile(('' if idx=='raw' else dev+' — ')+name,cap,free,k==i,lambda k=k:self.select(k))
+            self.tiles.append(tile)
+        idx,dev,name,cap,free,profile = self.rows[i]
+        self.detail.set_text(f'{name}:  •  {profile}  •  {ui.sizes(cap-free,cap)} used (including reserved)  •  {ui.sizes(free,cap)} available')
+        self.write.set_sensitive(self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK))
+
+    def open_volume(self, write):
+        if self.busy or not self.rows: return
+        idx = self.rows[self.selected][0]
+        image = str(self.image)
+        action = lambda:dopen_host.open_volume(image, -1 if idx=='raw' else int(idx), write)
+        if write:
+            ui.confirm(self.owner,'Open for writing','Eject the image from emulators and other tools first. '
+                       'Keep your own verified backup. DOpen uses transaction recovery, with no automatic full-image backup. Continue?',action)
+        else: action()
+
+    def eject_image(self):
+        if self.image: dopen_host.eject_volume(str(self.image))
+
+    def verify(self):
+        if self.rows:
+            image, idx = self.image, self.rows[self.selected][0]
+            self.run('Checking partition…', lambda:hdf.verify(image,idx),
+                     lambda _:self.status.set_text('Volume checks passed.'))
+
+def show(path=None):
+    global view
+    if view is None:
+        windows = Gtk.Window.get_toplevels()
+        owner = next(windows.get_item(i) for i in range(windows.get_n_items())
+                     if windows.get_item(i).get_name() == 'dopen-main-window')
+        holder = locate(owner, 'dopen-disk-holder')
+        view = DiskWorkspace(owner)
+        holder.append(view)
+        view.set_vexpand(True)
+    if path: view.load(path)
+
+def can_close():
+    if view is None: return True
+    if view.busy or view.wizard or getattr(view.owner,'_chooser',None):
+        ui.warning(view.owner,'Disk operation in progress','Finish or cancel the disk operation before closing DOpen.')
+        return False
+    return True

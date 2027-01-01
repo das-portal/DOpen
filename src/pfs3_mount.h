@@ -28,6 +28,10 @@ gboolean dopen_pfs3_browse(DOpenPFS3Manager *manager,
 void dopen_pfs3_show_image_actions(DOpenPFS3Manager *manager,
                                    DOpenLister *active);
 
+/* Used by Disk Manager. A requested partition is re-probed before opening. */
+gboolean dopen_pfs3_open_partition(DOpenPFS3Manager *, GFile *, int, gboolean, DOpenLister *);
+gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *, GFile *);
+
 /* Returns FALSE without dropping a drive entry if a live mount cannot be
  * safely unmounted.  Callers must keep the application open in that case. */
 gboolean dopen_pfs3_unmount_all(DOpenPFS3Manager *manager);
