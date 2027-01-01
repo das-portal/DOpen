@@ -6,6 +6,7 @@ if [[ -z "${DOPEN_COLLECTION_SOURCE:-}" && -f "$repo/collection/Makefile" ]]; th
 fi
 upstream=$1
 test -d "$upstream"
+export GTK_A11Y=none # Headless qualification only; no desktop accessibility bus.
 export XDG_CONFIG_HOME=$(mktemp -d)
 export XDG_DATA_HOME=$(mktemp -d)
 export XDG_CACHE_HOME=$(mktemp -d)
