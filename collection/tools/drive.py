@@ -320,6 +320,8 @@ def export(args):
     if not os.path.exists("/dev/fuse") or not shutil.which("fusermount3"):
         raise RuntimeError("FUSE is unavailable; no image was changed.")
     image = Path(args.image).absolute()
+    if image.suffix.lower() == ".bak":
+        raise ValueError("Choose a working HDF, not a backup file.")
     if not image.parent.is_dir() or image.parent.resolve() != image.parent:
         raise ValueError("Select a real, absolute output directory.")
     rows = read_manifest(args.manifest)
@@ -454,6 +456,8 @@ def collection_session(args):
     if not os.path.exists("/dev/fuse") or not shutil.which("fusermount3"):
         raise RuntimeError("FUSE is unavailable; no image was changed.")
     image = Path(args.image).absolute()
+    if image.suffix.lower() == ".bak":
+        raise ValueError("Choose a working HDF, not a backup file.")
     if not image.parent.is_dir() or image.parent.resolve() != image.parent:
         raise ValueError("Select a real, absolute image directory.")
     if args.create:

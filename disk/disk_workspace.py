@@ -137,8 +137,10 @@ class DiskWorkspace(Gtk.Box):
         available = bool(self.rows) and not self.busy
         mounted = self.image is not None and dopen_host.files_mounted(str(self.image))
         available = available and not mounted
-        for button in (self.browse,self.check,self.games): button.set_sensitive(available)
-        self.write.set_sensitive(available and self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK))
+        for button in (self.browse,self.check): button.set_sensitive(available)
+        writable = available and self.image.suffix.lower()!='.bak' and os.access(self.image,os.W_OK)
+        self.games.set_sensitive(writable)
+        self.write.set_sensitive(writable)
         self.eject.set_sensitive(mounted and not self.busy)
         self.new_button.set_sensitive(not self.busy)
         self.open_button.set_sensitive(not self.busy)

@@ -71,7 +71,7 @@ test-management:
 
 # Private pinned drive export tools. Never replace system AmiDisk/DOpen tools.
 drive-tools: whdget-drive-copy
-	$(MAKE) -C vendor/libpfs3 pfs3tool fusepfs3 extras/pfs3check-0.15.0/build/pfs3check
+	$(MAKE) -C vendor/libpfs3 pfs3tool pfs3rw fusepfs3 extras/pfs3check-0.15.0/build/pfs3check
 whdget-drive-copy: src/drive_copy.c src/core.c src/publish.c src/layout.c src/filters.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $^ -o $@ $(LDFLAGS) $(LDLIBS)
 .PHONY: drive-tools
