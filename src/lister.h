@@ -38,11 +38,21 @@ void dopen_lister_set_drop_files_func(DOpenLister *lister,
 void dopen_lister_open_path(DOpenLister *lister, const char *path);
 gboolean dopen_lister_open_navigable(DOpenLister *lister, GFile *file);
 void dopen_lister_go_up(DOpenLister *lister);
+void dopen_lister_go_root(DOpenLister *lister);
+void dopen_lister_go_back(DOpenLister *lister);
+void dopen_lister_go_forward(DOpenLister *lister);
+void dopen_lister_scroll(DOpenLister *lister, guint keyval, gboolean shift);
+void dopen_lister_show_buffers(DOpenLister *lister);
+void dopen_lister_clear_buffers(DOpenLister *lister);
+void dopen_lister_configure(DOpenLister *lister);
+void dopen_lister_set_directory_size(DOpenLister *lister, GFile *file, goffset size);
+void dopen_lister_clear_directory_sizes(DOpenLister *lister);
 void dopen_lister_focus_address(DOpenLister *lister);
 void dopen_lister_refresh(DOpenLister *lister);
 void dopen_lister_set_status(DOpenLister *lister, const char *message);
 GFile *dopen_lister_get_current_dir(DOpenLister *lister); /* new ref */
 GPtrArray *dopen_lister_get_selected_files(DOpenLister *lister); /* GFile refs */
+void dopen_lister_select_pattern(DOpenLister *lister, const char *pattern, gboolean filter);
 void dopen_lister_select_all(DOpenLister *lister);
 void dopen_lister_select_none(DOpenLister *lister);
 void dopen_lister_invert_selection(DOpenLister *lister);

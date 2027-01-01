@@ -251,6 +251,24 @@ static gboolean mount_live(PFS3Mount *mount)
            mount->mount_id != 0 && mountpoint_id(mount->mount_path) == mount->mount_id;
 }
 
+gboolean dopen_pfs3_is_managed_path(GFile *file)
+{
+    g_autofree char *path = file ? g_file_get_path(file) : NULL;
+    return active_manager && path_has_prefix(path,active_manager->mount_root);
+}
+
+GFile *dopen_pfs3_get_mount_root(GFile *file)
+{
+    g_autofree char *path = file ? g_file_get_path(file) : NULL;
+    if (!active_manager || !path_has_prefix(path,active_manager->mount_root)) return NULL;
+    for (guint i=0; i<active_manager->mounts->len; i++) {
+        PFS3Mount *mount = g_ptr_array_index(active_manager->mounts,i);
+        if (path_has_prefix(path,mount->mount_path) && mount_live(mount))
+            return g_file_new_for_path(mount->mount_path);
+    }
+    return NULL;
+}
+
 gboolean dopen_pfs3_check_file(GFile *file, GError **error)
 {
     g_autofree char *path = file ? g_file_get_path(file) : NULL;

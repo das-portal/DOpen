@@ -95,5 +95,5 @@ executable('pfs3check', 'vendor/libpfs3/checker/pfs3check.c',
 install_data('disk/hdf.py', 'disk/toolbox_gtk.py', 'disk/disk_workspace.py',
   install_dir: disk_dir)
 install_subdir('disk/handlers', install_dir: disk_dir)
-install_data('vendor/libpfs3/UPSTREAM-COMMIT', 'vendor/libpfs3/checker/LICENSE',
+install_data('vendor/libpfs3/UPSTREAM-COMMIT', 'vendor/libpfs3/DOPEN-DATESTAMP.patch', 'vendor/libpfs3/checker/LICENSE',
   install_dir: '/usr/share/doc/dopen/backend')

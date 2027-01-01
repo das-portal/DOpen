@@ -6,9 +6,9 @@ DOpen is a compact native GTK4 application inspired by Directory Opus 4. Use two
 
 This project was developed for personal use, including preparing and managing Amiga files from Linux. It is shared as a foundation for anyone who wants to fork, adapt or continue development. Contributions and independent testing are welcome; there is no commitment to ongoing maintenance, feature requests or support.
 
-> **Current development branch: 2.0-dev5 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
+> **DOpus 4 workflow candidate: 2.0-dev6 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
 
-[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-pfs3aio26) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
+[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-dopus4-pfs3aio26) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
 
 ## Installation
 
@@ -18,7 +18,7 @@ Choose the artifact for your system from the Actions run above. GitHub sign-in m
 
 | System | Architecture | Artifact |
 |---|---|---|
-| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev5-pfs3aio26-elementary-amd64` |
+| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev6-dopus4-pfs3aio26-elementary-amd64` |
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -32,7 +32,7 @@ Install only the matching package and only if its checksum passes. The helper sh
 ### Build from source
 
 ```sh
-git clone --branch dev/2.0-pfs3aio26 https://github.com/das-portal/DOpen.git
+git clone --branch dev/2.0-dopus4-pfs3aio26 https://github.com/das-portal/DOpen.git
 cd DOpen
 sudo apt install git build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 fuse3
 ./build.sh
@@ -45,11 +45,11 @@ Optional features use other tools. For example, install `rsync` for Sync Preview
 
 ## Everyday use
 
-1. Open one folder in the left lister and another in the right. Click a lister to make it the active **source**; the opposite lister is the destination.
-2. Select one or more files or drawers. Click **Copy** or use Ctrl+C to copy across. **Move** (Ctrl+M) transfers the selection instead. DOpen asks how to handle conflicts: Replace, Keep Both, Skip or Cancel.
-3. Double-click a folder or supported archive to open it in the active lister. Right-click a navigable item or Ctrl+Enter to open it opposite. Normal files open with their associated application.
-4. Use each lister's address bar, Back, Up and Sort controls independently. Hold Ctrl to reveal the related alternate toolbar bank. Ctrl+Tab swaps the lister locations.
-5. Supported built-in operations have three levels of session Undo. This is not a permanent backup, and it does not cover every cloud, archive, custom command or external application action. Drag-and-drop moves local-to-local and copies when Cloud is involved.
+1. Open folders in both listers. Click to choose the active source, then click individual rows to toggle selection.
+2. Copy with Ctrl+C; Move with Ctrl+Shift+M. Right-click a bank button to invoke its alternate command, and hover to see its shortcut.
+3. Double-click to open a file, drawer or supported archive. Space switches the source and Enter focuses the path field. Alt+Left/Right navigates previous/next directory.
+4. Use Configure (F10) to edit shortcuts and reorder or create button banks. Arrow keys scroll without changing selection.
+5. Supported built-in operations retain three levels of session Undo; this is not a permanent backup. Ctrl-drag copies; Ctrl+Shift-drag requests a move.
 
 DOpen supports Copy, Move, Rename, Trash, Duplicate, Link, New File and New Dir; selection tools, recursive filename search, checksums, binary comparison and image thumbnails. Workbench `.info` files are visible, with icon previews and ToolTypes editing; `.uaem` metadata companions are handled transparently during supported file operations.
 
@@ -60,7 +60,7 @@ DOpen supports Copy, Move, Rename, Trash, Duplicate, Link, New File and New Dir;
 3. Browse the mounted drive just like a folder. Select files in the other lister and copy them across, including any required Amiga companions. For a new HDF, create it first in AmiDisk Toolbox.
 4. Close any programs accessing the volume and eject its temporary drive in DOpen before changing access/partition or starting the emulator. Do not delete the active mount directory. If browsing a mount owned by AmiDisk or another tool, navigate to its Linux mount folder and unmount using the tool that owns it.
 
-DOpen 2.0-dev5 embeds the qualified [LibPFS3 GTK4 backend commit](https://github.com/das-portal/LibPFS3/commit/4c16897793c22fa4dcd8fa3d977c0a0227e6f74d) with AmiKit PFS3AIO 26.0 handlers and supports Classic PFS1, Large-file PFS2, Indexed PFS3, and Indexed PFS3 + large files. Native indexing is experimental; modified directories are repacked for the compatible native handler to reindex, not accelerated by a Linux B-tree.
+DOpen 2.0-dev6 is based on the qualified [LibPFS3 GTK4 backend commit](https://github.com/das-portal/LibPFS3/commit/4c16897793c22fa4dcd8fa3d977c0a0227e6f74d) with AmiKit PFS3AIO 26.0 handlers and supports Classic PFS1, Large-file PFS2, Indexed PFS3, and Indexed PFS3 + large files. Native indexing is experimental; modified directories are repacked for the compatible native handler to reindex, not accelerated by a Linux B-tree.
 
 **No automatic full HDF backups** are made by this build. Writable mounts retain the transaction recovery journal (`.pfs3-undo` beside the image); DOpen's normal Undo and metadata backups remain separate. A nonempty journal means recovery may be required. Do not remove it, rename/move the image or start the emulator. Close all image users and use the matching LibPFS3 `pfs3rw recover IMAGE` on the original image in place, then verify every partition with AmiDisk Toolbox or both checkers and compare expected file contents. See [PFS3 mounting](PFS3-MOUNTING.md) and the [LibPFS3 user guide](https://github.com/das-portal/LibPFS3/tree/dev/0.20-amidisk-gtk4-pfs3aio26). Generic ISO/IMG and ADF mounting are not supported.
 
@@ -312,3 +312,5 @@ The tested build is [1.0.2-dev4, commit aaadcb8](https://github.com/das-portal/D
 ## Licence
 
 DOpen is distributed under GPL-3.0-or-later; see [COPYING](COPYING). The bundled LibPFS3 code carries the original PFS3 licence and attribution in [vendor/libpfs3](vendor/libpfs3/NOTICE). This product includes software developed by Michiel Pelt. Retain the applicable notices in forks and releases.
+
+Dev6 includes a tracked native DateStamp extension; its qualification is independent of the original dev4/dev5 backend tests. See [DOpen 2.0](DOPEN-2.0.md).

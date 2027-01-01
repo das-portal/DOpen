@@ -2510,6 +2510,24 @@ static bool pfs3_set_protection_impl(struct pfs3_volume *volume, const char *pat
     return ok;
 }
 
+static bool pfs3_set_datestamp_impl(struct pfs3_volume *volume, const char *path,
+                                   uint16_t day, uint16_t minute, uint16_t tick,
+                                   struct pfs3_error *error)
+{
+    struct pfs3_directory directory = {0};
+    char name[PFS3_MAX_NAME + 1u];
+    int index;
+    bool ok;
+    if (!require_writable(volume, error) ||
+        !locate_record(volume, path, &directory, &index, name, true, error)) return false;
+    directory.records[index].day = day;
+    directory.records[index].minute = minute;
+    directory.records[index].tick = tick;
+    ok = directory_save(volume, &directory, error);
+    directory_reset(&directory);
+    return ok;
+}
+
 bool pfs3_sync(struct pfs3_volume *volume, struct pfs3_error *error)
 {
     if (!volume) { werror(error, "volume is not open"); return false; }
@@ -3103,5 +3121,22 @@ bool pfs3_set_protection(struct pfs3_volume *volume, const char *path, uint8_t p
     error->message[0] = '\0';
     if (!pfs3_transaction_begin(volume, error)) return false;
     ok = pfs3_set_protection_impl(volume, path, protection, error);
+    return pfs3_transaction_end(volume, ok, error);
+}
+
+bool pfs3_set_datestamp(struct pfs3_volume *volume, const char *path,
+                       uint16_t day, uint16_t minute, uint16_t tick,
+                       struct pfs3_error *error)
+{
+    struct pfs3_error local = {{0}};
+    bool ok;
+    if (!error) error = &local;
+    error->message[0] = '\0';
+    if (minute >= 1440u || tick >= 3000u) {
+        werror(error, "invalid Amiga datestamp");
+        return false;
+    }
+    if (!pfs3_transaction_begin(volume, error)) return false;
+    ok = pfs3_set_datestamp_impl(volume, path, day, minute, tick, error);
     return pfs3_transaction_end(volume, ok, error);
 }

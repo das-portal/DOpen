@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/xattr.h>
+#include <fcntl.h>
+#include <time.h>
 
 typedef struct {
     GtkWidget *window;
@@ -1782,16 +1785,26 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
 
         if (target == NULL) {
             alert(ctx, "Operation failed", "Enter a valid name.");
-        } else if (g_strcmp0(data->kind, "rename") == 0) {
+        } else if (g_strcmp0(data->kind, "rename") == 0 ||
+                   g_strcmp0(data->kind, "copyas") == 0 ||
+                   g_strcmp0(data->kind, "moveas") == 0 ||
+                   g_strcmp0(data->kind, "clone") == 0) {
             g_autoptr(GPtrArray) selected = dopen_lister_get_selected_files(ctx->active);
-            undo = undo_entry_new("Rename");
-            if (selected != NULL && selected->len == 1) {
+            gboolean move = g_strcmp0(data->kind, "rename") == 0 || g_strcmp0(data->kind, "moveas") == 0;
+            undo = undo_entry_new(data->kind);
+            if (g_strcmp0(data->kind, "copyas") == 0 || g_strcmp0(data->kind, "moveas") == 0) {
+                g_clear_object(&directory);
+                directory = dopen_lister_get_current_dir(other_lister(ctx));
+                g_clear_object(&target);
+                if (directory != NULL) target = g_file_get_child(directory, name);
+            }
+            if (target != NULL && selected != NULL && selected->len == 1 && valid_new_item_name(name, &error)) {
                 result = transfer_one_to_target(ctx,
                                                 g_ptr_array_index(selected, 0),
                                                 target,
-                                                TRUE,
-                                                TRUE,
-                                                "Rename conflict",
+                                                move,
+                                                move,
+                                                "Named transfer conflict",
                                                 &conflicts,
                                                 undo,
                                                 &error);
@@ -1849,10 +1862,12 @@ show_text_dialog(DOpenOperationContext *ctx,
     GtkWidget *area;
     TextDialogData *data;
 
-    if (!ensure_active_writable(ctx, title))
+    gboolean opposite = g_strcmp0(kind, "copyas") == 0 || g_strcmp0(kind, "moveas") == 0;
+    if ((opposite && !ensure_other_writable(ctx, title)) ||
+        ((!opposite || g_strcmp0(kind, "moveas") == 0) && !ensure_active_writable(ctx, title)))
         return;
 
-    if (g_strcmp0(kind, "rename") == 0) {
+    if (g_strcmp0(kind, "rename") == 0 || opposite || g_strcmp0(kind, "clone") == 0) {
         g_autoptr(GPtrArray) selected = dopen_lister_get_selected_files(ctx->active);
         if (selected == NULL || selected->len != 1) {
             status(ctx, "Select exactly one item to rename.");
@@ -3068,6 +3083,16 @@ metadata_timestamp_for(GFile *file)
     return g_strdup_printf("%s.%02u", base, microseconds / 10000);
 }
 
+/* Native metadata is never replaced by host sidecars on a managed image. */
+static gboolean
+native_amiga_metadata(GFile *file)
+{
+    g_autofree char *path = g_file_get_path(file);
+    char byte;
+    return dopen_pfs3_is_managed_path(file) ||
+        (path != NULL && lgetxattr(path, "user.amiga.protection", &byte, 1) >= 0);
+}
+
 static void
 read_amiga_protection(GFile *file,
                       gboolean flags[8],
@@ -3082,6 +3107,23 @@ read_amiga_protection(GFile *file,
     g_autofree char *contents = NULL;
     gsize length = 0;
     struct stat st;
+
+    if (native_amiga_metadata(file)) {
+        unsigned char bits = 0;
+        char comment[4097];
+        ssize_t length;
+        if (path != NULL && lgetxattr(path, "user.amiga.protection", &bits, 1) == 1) {
+            for (guint i = 0; i < 8; i++)
+                flags[i] = i < 4 ? (bits & (1u << (7 - i))) != 0
+                                 : (bits & (1u << (7 - i))) == 0;
+        } else {
+            memset(flags, 0, sizeof(gboolean) * 8);
+        }
+        length = path != NULL ? lgetxattr(path, "user.amiga.comment", comment, sizeof(comment) - 1) : -1;
+        *comment_out = length >= 0 ? g_strndup(comment, length) : g_strdup("");
+        *timestamp_out = metadata_timestamp_for(file);
+        return;
+    }
 
     memset(flags, 0, sizeof(gboolean) * 8);
     flags[4] = TRUE;
@@ -3147,6 +3189,17 @@ write_amiga_protection(GFile *file,
     mode_t old_mode = 0;
     gboolean change_unix_mode = FALSE;
     GFileType file_type;
+
+    if (native_amiga_metadata(file)) {
+        unsigned char bits = 0;
+        for (guint i = 0; i < 8; i++)
+            if (i < 4 ? flags[i] : !flags[i]) bits |= 1u << (7 - i);
+        if (path != NULL && lsetxattr(path, "user.amiga.protection", &bits, 1, 0) == 0)
+            return TRUE;
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                    "Could not write native Amiga protection: %s", g_strerror(errno));
+        return FALSE;
+    }
 
     if (path == NULL || sidecar_path == NULL) {
         g_set_error_literal(error,
@@ -5832,6 +5885,7 @@ typedef struct {
     DOpenOperationContext *ctx;
     GtkWidget *entry;
     GtkWidget *recursive;
+    gboolean content;
 } SearchDialogData;
 
 typedef struct {
@@ -5865,17 +5919,39 @@ search_result_row_activated(GtkListBox *box,
 static gboolean
 name_matches(const char *name, const char *needle_folded)
 {
-    g_autofree char *folded = NULL;
-    if (name == NULL)
-        return FALSE;
-    folded = g_utf8_casefold(name, -1);
-    return strstr(folded, needle_folded) != NULL;
+    g_autofree char *folded = name ? g_utf8_casefold(name, -1) : NULL;
+    return folded != NULL && g_pattern_match_simple(needle_folded, folded);
+}
+
+static gboolean
+content_matches(GFile *file, const char *needle)
+{
+    g_autoptr(GFileInputStream) input = g_file_read(file, NULL, NULL);
+    if (!input) return FALSE;
+    /* Stream with overlap, including binary files; never load whole files. */
+    gsize n = strlen(needle), retained = 0;
+    if (!n || n > 65536) return FALSE;
+    g_autofree char *buffer = g_malloc(65536 + n);
+    for (;;) {
+        gssize got = g_input_stream_read(G_INPUT_STREAM(input), buffer + retained, 65536, NULL, NULL);
+        if (got <= 0) return FALSE;
+        gsize length = retained + got;
+        for (gsize i = 0; i + n <= length; i++) {
+            gsize j = 0;
+            while (j < n && g_ascii_tolower(buffer[i+j]) == g_ascii_tolower(needle[j])) j++;
+            if (j == n) return TRUE;
+        }
+        retained = MIN(n - 1, length);
+        memmove(buffer, buffer + length - retained, retained);
+        pump_events();
+    }
 }
 
 static void
 search_directory_recursive(GFile *directory,
                            const char *needle_folded,
                            gboolean recursive,
+                           gboolean content,
                            gboolean show_hidden,
                            GPtrArray *matches,
                            guint limit,
@@ -5917,13 +5993,14 @@ search_directory_recursive(GFile *directory,
         type = g_file_info_get_file_type(info);
         child = g_file_get_child(directory, name);
 
-        if (name_matches(name, needle_folded))
+        if (content ? (type == G_FILE_TYPE_REGULAR && content_matches(child, needle_folded))
+                    : name_matches(name, needle_folded))
             g_ptr_array_add(matches, g_object_ref(child));
         if (matches->len >= limit)
             break;
 
         if (recursive && type == G_FILE_TYPE_DIRECTORY)
-            search_directory_recursive(child, needle_folded, TRUE, show_hidden,
+            search_directory_recursive(child, needle_folded, TRUE, content, show_hidden,
                                        matches, limit, error);
         if (error != NULL && *error != NULL)
             break;
@@ -6033,7 +6110,7 @@ search_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
             status(ctx, "Enter part of a file or drawer name to search for.");
         } else {
             needle = g_utf8_casefold(query, -1);
-            search_directory_recursive(root, needle, recursive,
+            search_directory_recursive(root, needle, recursive, data->content,
                                        dopen_lister_get_show_hidden(ctx->active),
                                        matches, 5000, &error);
             if (error != NULL) {
@@ -6054,10 +6131,10 @@ search_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
 }
 
 static void
-do_search(DOpenOperationContext *ctx)
+do_search(DOpenOperationContext *ctx, gboolean content)
 {
     GtkWidget *dialog = gtk_dialog_new_with_buttons(
-        "Find files and drawers",
+        content ? "Search file contents" : "Hunt files and drawers",
         ctx->window,
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
         "Cancel", GTK_RESPONSE_CANCEL,
@@ -6065,7 +6142,7 @@ do_search(DOpenOperationContext *ctx)
         NULL);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    GtkWidget *label = gtk_label_new("Name contains:");
+    GtkWidget *label = gtk_label_new(content ? "File contents contain (ASCII case insensitive):" : "Name wildcard (* and ?):");
     GtkWidget *entry = gtk_search_entry_new();
     GtkWidget *recursive = gtk_check_button_new_with_label("Search subdrawers");
     SearchDialogData *data = g_new0(SearchDialogData, 1);
@@ -6085,12 +6162,254 @@ do_search(DOpenOperationContext *ctx)
     data->ctx = ctx;
     data->entry = entry;
     data->recursive = recursive;
+    data->content = content;
     g_signal_connect(dialog, "response",
                      G_CALLBACK(search_dialog_response), data);
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
     gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
     gtk_window_present(GTK_WINDOW(dialog));
     gtk_widget_grab_focus(entry);
+}
+
+/* Compatibility commands deliberately reuse guarded transfer and metadata paths. */
+typedef struct {
+    DOpenOperationContext *ctx;
+    GtkWidget *entry;
+    char *kind;
+    GPtrArray *files;
+} CompatRequest;
+
+/* Size calculation never follows symlinks. It reports apparent content bytes,
+ * not allocation or filesystem metadata overhead. */
+static gboolean compat_tree_size(GFile *file,guint depth,guint64 *size,GError **error)
+{
+    if(depth>128){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"Directory nesting exceeds the safety limit");return FALSE;}
+    if(!dopen_pfs3_check_file(file,error))return FALSE;
+    g_autoptr(GFileInfo) info=g_file_query_info(file,"standard::type,standard::size",G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,error);
+    if(!info)return FALSE;
+    GFileType type=g_file_info_get_file_type(info);
+    if(type!=G_FILE_TYPE_DIRECTORY) {
+        guint64 n=(guint64)MAX((goffset)0,g_file_info_get_size(info));
+        if(G_MAXUINT64-*size<n){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"Size sum overflow");return FALSE;}
+        *size+=n;return TRUE;
+    }
+    g_autoptr(GFileEnumerator) it=g_file_enumerate_children(file,"standard::name",G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,error);
+    if(!it)return FALSE;
+    while(TRUE){
+        g_autoptr(GFileInfo) child=g_file_enumerator_next_file(it,NULL,error);
+        if(!child)return !*error;
+        g_autoptr(GFile) entry=g_file_get_child(file,g_file_info_get_name(child));
+        if(!compat_tree_size(entry,depth+1,size,error))return FALSE;
+    }
+}
+static void compat_sizes(DOpenOperationContext *ctx,gboolean check_fit)
+{
+    g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(ctx->active);
+    g_autoptr(GError) error=NULL;
+    if(!files || !files->len){status(ctx,"Select one or more files or drawers.");return;}
+    guint64 total=0;
+    for(guint i=0;i<files->len;i++){
+        GFile *file=g_ptr_array_index(files,i);guint64 size=0;
+        if(!compat_tree_size(file,0,&size,&error)||G_MAXUINT64-total<size){
+            alert(ctx,"Size calculation stopped",error?error->message:"Size sum overflow");return;
+        }
+        total+=size;
+        if(!check_fit && g_file_query_file_type(file,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)==G_FILE_TYPE_DIRECTORY)
+            dopen_lister_set_directory_size(ctx->active,file,(goffset)MIN(size,G_MAXINT64));
+    }
+    g_autofree char *used=g_format_size_full(total,G_FORMAT_SIZE_IEC_UNITS);
+    if(!check_fit){g_autofree char *message=g_strdup_printf("Selected content: %s",used);status(ctx,message);return;}
+    DOpenLister *other=ctx->active==ctx->source?ctx->destination:ctx->source;
+    if(dopen_lister_is_read_only(other)){alert(ctx,"Check Fit","Destination is read-only.");return;}
+    g_autoptr(GFile) dest=dopen_lister_get_current_dir(other);
+    if(!dopen_pfs3_check_file(dest,&error)){alert(ctx,"Check Fit",error->message);return;}
+    g_autoptr(GFileInfo) fs=g_file_query_filesystem_info(dest,G_FILE_ATTRIBUTE_FILESYSTEM_FREE,NULL,&error);
+    if(!fs || !g_file_info_has_attribute(fs,G_FILE_ATTRIBUTE_FILESYSTEM_FREE)){alert(ctx,"Check Fit","Destination free space is unavailable.");return;}
+    guint64 free_bytes=g_file_info_get_attribute_uint64(fs,G_FILE_ATTRIBUTE_FILESYSTEM_FREE);
+    g_autofree char *available=g_format_size_full(free_bytes,G_FORMAT_SIZE_IEC_UNITS);
+    g_autofree char *message=g_strdup_printf("%s selected content; %s free. %s (Excludes allocation overhead and metadata.)",used,available,total<=free_bytes?"Content may fit":"Not enough free space");
+    alert(ctx,"Check Fit",message);
+}
+
+static void
+compat_request_response(GtkDialog *dialog, int response, gpointer user_data)
+{
+    CompatRequest *data = user_data;
+    DOpenOperationContext *ctx = data->ctx;
+    g_autoptr(GError) error = NULL;
+    guint done = 0;
+    if (response == GTK_RESPONSE_OK) {
+        const char *text = gtk_editable_get_text(GTK_EDITABLE(data->entry));
+        if(g_str_equal(data->kind,"select") || g_str_equal(data->kind,"filter")) {
+            dopen_lister_select_pattern(ctx->active,text,g_str_equal(data->kind,"filter"));
+            goto finished;
+        }
+        for (guint i = 0; i < data->files->len; i++) {
+            GFile *file = g_ptr_array_index(data->files, i);
+            if(!dopen_pfs3_check_file(file,&error))break;
+            g_autofree char *path = g_file_get_path(file);
+            if (path == NULL) {
+                g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "This command requires a local file.");
+                break;
+            }
+            if (g_str_equal(data->kind, "comment")) {
+                if (strchr(text, '\n') || strchr(text, '\r') || strlen(text) > 255) {
+                    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Comments must be one line, at most 255 bytes.");
+                    break;
+                }
+                if (native_amiga_metadata(file)) {
+                    if (lsetxattr(path, "user.amiga.comment", text, strlen(text), 0) != 0)
+                        g_set_error(&error, G_IO_ERROR, g_io_error_from_errno(errno), "Native comment update failed: %s", g_strerror(errno));
+                } else if (directory_uses_binary_fsdb(file)) {
+                    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "Binary _UAEFSDB metadata cannot be safely changed with a .uaem sidecar.");
+                } else {
+                    gboolean flags[8];
+                    g_autofree char *stamp = NULL, *old = NULL;
+                    g_autoptr(GFile) sidecar = uaem_sidecar_for(file);
+                    g_autofree char *sidepath = sidecar ? g_file_get_path(sidecar) : NULL;
+                    char protection[9];
+                    read_amiga_protection(file, flags, &stamp, &old);
+                    for (guint j = 0; j < 8; j++) protection[j] = flags[j] ? amiga_protection_letters[j] : '-';
+                    protection[8] = 0;
+                    g_autofree char *line = g_strdup_printf("%s %s %s\n", protection, stamp, text);
+                    if (sidepath == NULL || !g_file_set_contents(sidepath, line, -1, &error)) {
+                        if (!error) g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "No local sidecar path.");
+                    }
+                }
+            } else if (g_str_equal(data->kind,"addicon")) {
+                g_autofree char *helper=dopen_find_icon_helper();
+                if(!helper || !g_path_is_absolute(text) || !g_file_test(text,G_FILE_TEST_IS_REGULAR)){
+                    g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_ARGUMENT,"Choose an existing absolute .info template path.");
+                } else {
+                    g_autofree char *name=g_file_get_basename(file);
+                    if(file_name_is_info(file)) {g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_INVALID_ARGUMENT,"Select an object, not its .info file.");}
+                    else {
+                        char *argv[]={helper,"dump",(char*)text,NULL};
+                        gint rc=0;g_autofree char *out=NULL,*err=NULL;
+                        if(g_spawn_sync(NULL,argv,NULL,G_SPAWN_SEARCH_PATH,NULL,NULL,&out,&err,&rc,&error) && g_spawn_check_wait_status(rc,&error)) {
+                            g_autoptr(GFile) parent=g_file_get_parent(file);
+                            g_autofree char *icon_name=g_strconcat(name,".info",NULL);
+                            g_autoptr(GFile) target=g_file_get_child(parent,icon_name);
+                            g_autoptr(GFile) source=g_file_new_for_path(text);
+                            if(dopen_pfs3_check_file(target,&error))g_file_copy(source,target,G_FILE_COPY_NONE,NULL,NULL,NULL,&error);
+                        }
+                    }
+                }
+            } else if (g_str_equal(data->kind, "datestamp")) {
+                g_autoptr(GDateTime) now = g_date_time_new_now_local();
+                g_autoptr(GTimeZone) zone = g_time_zone_new_local();
+                g_autoptr(GDateTime) when = *text ? g_date_time_new_from_iso8601(text, zone) : g_date_time_ref(now);
+                if (!when) {
+                    g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Use an ISO date and time, for example 2025-01-31T12:30:00.");
+                } else {
+                    struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = g_date_time_to_unix(when), .tv_nsec = g_date_time_get_microsecond(when) * 1000}};
+                    if (utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) != 0)
+                        g_set_error(&error, G_IO_ERROR, g_io_error_from_errno(errno), "DateStamp failed (filesystem timestamp support is required): %s", g_strerror(errno));
+                }
+            } else {
+                gint argc = 0;
+                g_auto(GStrv) args = NULL;
+                g_autoptr(GPtrArray) argv = g_ptr_array_new();
+                if (*text && !g_shell_parse_argv(text, &argc, &args, &error)) break;
+                if (g_str_equal(data->kind, "execute")) g_ptr_array_add(argv, "/bin/sh");
+                g_ptr_array_add(argv, path);
+                for (gint j = 0; j < argc; j++) g_ptr_array_add(argv, args[j]);
+                g_ptr_array_add(argv, NULL);
+                g_autoptr(GFile) parent = g_file_get_parent(file);
+                g_autofree char *cwd = parent ? g_file_get_path(parent) : NULL;
+                g_spawn_async(cwd, (char **)argv->pdata, NULL, 0, NULL, NULL, NULL, &error);
+            }
+            if (error) break;
+            done++;
+        }
+        if (error) alert(ctx, "Command stopped", error->message);
+        else {
+            g_autofree char *message = g_strdup_printf("%s: %u item(s) completed.", data->kind, done);
+            status(ctx, message);
+        }
+        dopen_lister_refresh(ctx->active);
+    }
+finished:
+    gtk_window_destroy(GTK_WINDOW(dialog));
+    g_ptr_array_unref(data->files);
+    g_free(data->kind);
+    g_free(data);
+}
+
+static void
+compat_request(DOpenOperationContext *ctx, const char *kind)
+{
+    g_autoptr(GPtrArray) files = dopen_lister_get_selected_files(ctx->active);
+    gboolean metadata = g_str_equal(kind, "comment") || g_str_equal(kind, "datestamp") || g_str_equal(kind,"addicon");
+    gboolean pattern=g_str_equal(kind,"select") || g_str_equal(kind,"filter");
+    if (!pattern && (!files || files->len == 0 || (!metadata && files->len != 1))) {
+        status(ctx, metadata ? "Select one or more items." : "Select exactly one local executable or script.");
+        return;
+    }
+    if (metadata && !ensure_active_writable(ctx, kind)) return;
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(kind, ctx->window,
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "Cancel", GTK_RESPONSE_CANCEL,
+        "Apply", GTK_RESPONSE_OK, NULL);
+    GtkWidget *entry = gtk_entry_new();
+    GtkWidget *label = gtk_label_new(pattern ? "Filename pattern (* and ?; blank clears filter):" : g_str_equal(kind, "comment") ? "Amiga comment (blank clears):" :
+        g_str_equal(kind,"addicon") ? "Absolute path to a compatible Workbench .info template (existing icons are never replaced):" :
+        g_str_equal(kind, "datestamp") ? "ISO date/time (blank uses now):" :
+        g_str_equal(kind, "execute") ? "Shell script arguments (quoted arguments supported):" : "Executable arguments (quoted arguments supported):");
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_box_append(GTK_BOX(area), label);
+    gtk_box_append(GTK_BOX(area), entry);
+    CompatRequest *data = g_new0(CompatRequest, 1);
+    data->ctx = ctx; data->entry = entry; data->kind = g_strdup(kind); data->files = g_steal_pointer(&files);
+    g_signal_connect(dialog, "response", G_CALLBACK(compat_request_response), data);
+    gtk_window_present(GTK_WINDOW(dialog));
+}
+
+static void
+compat_read(DOpenOperationContext *ctx, gboolean hex)
+{
+    g_autoptr(GPtrArray) files = dopen_lister_get_selected_files(ctx->active);
+    g_autoptr(GError) error = NULL;
+    if (!files || files->len != 1) { status(ctx, "Select exactly one file to read."); return; }
+    GFile *file = g_ptr_array_index(files, 0);
+    g_autoptr(GFileInputStream) stream = g_file_read(file, NULL, &error);
+    if (!stream) { alert(ctx, "Read failed", error->message); return; }
+    /* A bounded reader prevents a large/binary file from exhausting the UI. */
+    g_autofree char *bytes = g_malloc(1024 * 1024 + 1);
+    gsize length = 0;
+    if (!g_input_stream_read_all(G_INPUT_STREAM(stream), bytes, 1024 * 1024, &length, NULL, &error)) {
+        alert(ctx, "Read failed", error->message); return;
+    }
+    bytes[length] = 0;
+    GString *text = g_string_new(NULL);
+    if (hex) {
+        for (gsize i = 0; i < length; i += 16) {
+            g_string_append_printf(text, "%08" G_GSIZE_MODIFIER "x  ", i);
+            for (gsize j = 0; j < 16; j++) {
+                if (i + j < length) g_string_append_printf(text, "%02x ", (guchar)bytes[i+j]);
+                else g_string_append(text, "   ");
+            }
+            g_string_append(text, " ");
+            for (gsize j = i; j < MIN(i+16, length); j++) g_string_append_c(text, g_ascii_isprint(bytes[j]) ? bytes[j] : '.');
+            g_string_append_c(text, '\n');
+        }
+    } else {
+        g_autofree char *valid = g_utf8_make_valid(bytes, length);
+        g_string_append(text, valid);
+    }
+    if (length == 1024 * 1024) g_string_append(text, "\n[Display limited to first 1 MiB]\n");
+    GtkWidget *window = gtk_window_new(), *scroll = gtk_scrolled_window_new(), *view = gtk_text_view_new();
+    g_autofree char *title = g_file_get_basename(file);
+    gtk_window_set_title(GTK_WINDOW(window), title);
+    gtk_window_set_transient_for(GTK_WINDOW(window), ctx->window);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(window), 800, 600);
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), text->str, text->len);
+    g_string_free(text, TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
+    gtk_window_set_child(GTK_WINDOW(window), scroll);
+    gtk_window_present(GTK_WINDOW(window));
 }
 
 static void
@@ -6111,6 +6430,12 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         do_copy_move(ctx, FALSE);
     else if (g_str_equal(command, "move"))
         do_copy_move(ctx, TRUE);
+    else if (g_str_equal(command,"checkfit") || g_str_equal(command,"getsizes"))
+        compat_sizes(ctx,g_str_equal(command,"checkfit"));
+    else if (g_str_equal(command,"select") || g_str_equal(command,"filter"))
+        compat_request(ctx,command);
+    else if (g_str_equal(command, "copyas") || g_str_equal(command, "moveas") || g_str_equal(command, "clone"))
+        show_text_dialog(ctx, "Destination name", command);
     else if (g_str_equal(command, "duplicate"))
         do_duplicate(ctx);
     else if (g_str_equal(command, "link"))
@@ -6137,15 +6462,32 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         do_open_with(ctx);
     else if (g_str_equal(command, "edit"))
         launch_editor(ctx);
-    else if (g_str_equal(command, "execute"))
+    else if (g_str_equal(command, "run") || g_str_equal(command, "execute") ||
+             g_str_equal(command, "comment") || g_str_equal(command, "datestamp") || g_str_equal(command,"addicon"))
+        compat_request(ctx, command);
+    else if (g_str_equal(command, "runlegacy"))
         execute_selected(ctx);
+    else if (g_str_equal(command, "read") || g_str_equal(command, "ansiread") || g_str_equal(command, "hexread"))
+        compat_read(ctx, g_str_equal(command, "hexread"));
+    else if (g_str_equal(command,"loopplay")) {
+        g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(ctx->active);
+        g_autofree char *player=g_find_program_in_path("ffplay");
+        if(!player || !files || files->len!=1){status(ctx,"Loop Play requires ffplay (FFmpeg) and one selected media file.");return;}
+        GFile *file=g_ptr_array_index(files,0);
+        g_autofree char *path=g_file_get_path(file);g_autoptr(GError) error=NULL;
+        if(!path || !dopen_pfs3_check_file(file,&error)){status(ctx,"Media file unavailable.");return;}
+        char *argv[]={player,"-loop","0",path,NULL};
+        if(!g_spawn_async(NULL,argv,NULL,0,NULL,NULL,NULL,&error))alert(ctx,"Loop Play",error->message);
+    } else if (g_str_equal(command, "show") || g_str_equal(command, "play")) {
+        launch_default(ctx);
+    }
     else if (g_str_equal(command, "terminal"))
         do_terminal(ctx);
     else if (g_str_equal(command, "info"))
         do_info(ctx);
     else if (g_str_equal(command, "protect"))
         do_protect(ctx);
-    else if (g_str_equal(command, "tooltypes"))
+    else if (g_str_equal(command, "tooltypes") || g_str_equal(command, "iconinfo"))
         do_tooltypes(ctx);
     else if (g_str_equal(command, "selectall"))
         dopen_lister_select_all(ctx->active);
@@ -6183,8 +6525,8 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         do_archive_make(ctx, TRUE);
     else if (g_str_equal(command, "maketgz"))
         do_archive_make(ctx, FALSE);
-    else if (g_str_equal(command, "search"))
-        do_search(ctx);
+    else if (g_str_equal(command, "search") || g_str_equal(command, "hunt"))
+        do_search(ctx, g_str_equal(command, "search"));
     else if (g_str_equal(command, "refresh"))
         do_refresh(ctx);
     else

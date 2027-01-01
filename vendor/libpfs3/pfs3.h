@@ -201,6 +201,11 @@ bool pfs3_set_comment(struct pfs3_volume *volume, const char *path,
                       const char *comment, struct pfs3_error *error);
 bool pfs3_set_protection(struct pfs3_volume *volume, const char *path,
                          uint8_t protection, struct pfs3_error *error);
+/* Set the native Amiga date stamp (days since 1978-01-01, minutes
+ * since midnight, 50 Hz ticks since the start of the minute). */
+bool pfs3_set_datestamp(struct pfs3_volume *volume, const char *path,
+                       uint16_t day, uint16_t minute, uint16_t tick,
+                       struct pfs3_error *error);
 bool pfs3_verify(struct pfs3_volume *volume, struct pfs3_error *error);
 bool pfs3_sync(struct pfs3_volume *volume, struct pfs3_error *error);
 

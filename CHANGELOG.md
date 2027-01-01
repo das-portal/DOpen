@@ -1,5 +1,12 @@
 ## 2.0.0~dev4 — PFS3AIO Revision '26 development qualification
 
+## 2.0-dev6 — DOpus 4 workflow candidate
+
+- Classic shortcut defaults, live hover hints and editable command banks.
+- Toggle and paint selection, history buffers, root navigation, named transfers, bounded viewers and native metadata.
+- Tracks a small DateStamp extension over the qualified PFS3AIO 26 backend.
+- Separate qualification branch; dev5 remains the baseline.
+
 ## 2.0-dev5 — PFS3AIO '26, Drive Manager
 
 - Continues the qualified dev4 backend pin and exact native handler bundle.

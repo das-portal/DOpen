@@ -181,6 +181,8 @@ static void fill_stat(struct fusepfs3 *fs, const struct pfs3_dir_entry *entry,
     st->st_blocks = (blkcnt_t)((entry->size + 511u) / 512u);
     st->st_uid = fs->uid; st->st_gid = fs->gid;
     st->st_mtime = st->st_ctime = st->st_atime = root ? time(NULL) : amiga_time(entry);
+    if (!root) st->st_mtim.tv_nsec = st->st_ctim.tv_nsec = st->st_atim.tv_nsec =
+        (long)(entry->creation_tick % 50u) * 20000000L;
 }
 static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *fi)
 {
@@ -583,6 +585,57 @@ static int fs_chmod(const char *path, mode_t mode, struct fuse_file_info *fi)
     pthread_mutex_unlock(&fs->mutex); return rc;
 }
 
+/* PFS stores a single 50 Hz datestamp, exposed as mtime. Linux atime
+ * is not independently persisted. Never silently wrap the 16-bit day. */
+static int fs_utimens(const char *path, const struct timespec times[2],
+                      struct fuse_file_info *fi)
+{
+    struct fusepfs3 *fs = fs_state();
+    struct open_file *h = handle_of(fi);
+    struct pfs3_dir_entry entry;
+    struct pfs3_error error = {{0}};
+    struct timespec stamp;
+    uint16_t day = 0, minute = 0, tick = 0;
+    bool root = false;
+    int rc = 0;
+    if (fs->read_only) return -EROFS;
+    if (invalid_linux_path(path)) return -EINVAL;
+    bool omit = times && times[1].tv_nsec == UTIME_OMIT;
+    if (!omit) {
+        if (!times || times[1].tv_nsec == UTIME_NOW) {
+            if (clock_gettime(CLOCK_REALTIME, &stamp) != 0) return -errno;
+        } else stamp = times[1];
+        if (stamp.tv_nsec < 0 || stamp.tv_nsec >= 1000000000L) return -EINVAL;
+        const int64_t epoch = 252460800LL;
+        if ((int64_t)stamp.tv_sec < epoch ||
+            (int64_t)stamp.tv_sec >= epoch + 65536LL * 86400LL) return -ERANGE;
+        uint64_t seconds = (uint64_t)((int64_t)stamp.tv_sec - epoch);
+        day = (uint16_t)(seconds / 86400u);
+        minute = (uint16_t)((seconds % 86400u) / 60u);
+        tick = (uint16_t)((seconds % 60u) * 50u + stamp.tv_nsec / 20000000L);
+    }
+    pthread_mutex_lock(&fs->mutex);
+    if (fs->image.poisoned) rc = -EIO;
+    else if (h && !h->node->linked) entry = h->node->entry;
+    else rc = lookup_locked(fs, h ? h->node->path : path, &entry, &root);
+    if (!rc && !omit && root) rc = -EPERM;
+    if (!rc && !omit) {
+        if ((!h || h->node->linked) &&
+            !pfs3_set_datestamp(&fs->volume, h ? h->node->path : path,
+                                day, minute, tick, &error)) rc = pfs_error(&error);
+        if (!rc) {
+            struct file_node *node = h ? h->node : find_node(fs, entry.anode);
+            if (node) {
+                node->entry.creation_day = day;
+                node->entry.creation_minute = minute;
+                node->entry.creation_tick = tick;
+            }
+        }
+    }
+    pthread_mutex_unlock(&fs->mutex);
+    return rc;
+}
+
 static int fs_access(const char *path, int mask)
 {
     struct stat st;
@@ -699,7 +752,7 @@ static const struct fuse_operations operations = {
     .create = fs_create, .read = fs_read, .write = fs_write,
     .flush = fs_flush, .fsync = fs_fsync, .release = fs_release,
     .truncate = fs_truncate, .mkdir = fs_mkdir, .unlink = fs_unlink,
-    .rmdir = fs_rmdir, .rename = fs_rename, .chmod = fs_chmod,
+    .rmdir = fs_rmdir, .rename = fs_rename, .chmod = fs_chmod, .utimens = fs_utimens,
     .access = fs_access, .statfs = fs_statfs,
     .getxattr = fs_getxattr, .listxattr = fs_listxattr, .setxattr = fs_setxattr,
     .init = fs_init, .destroy = fs_destroy,

@@ -1,7 +1,7 @@
 name: DOpen 2.0 elementary qualification
 on:
   push:
-    branches: ["dev/2.0-pfs3aio26"]
+    branches: ["dev/2.0-dopus4-pfs3aio26"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,12 +21,19 @@ jobs:
         run: |
           (cd disk/handlers && sha256sum -c SHA256SUMS)
           cmp disk/handlers/SHA256SUMS upstream/gui/handlers/SHA256SUMS
+      - name: Apply the tracked native DateStamp extension to the shared backend
+        run: |
+          git -C upstream apply --check "$GITHUB_WORKSPACE/vendor/libpfs3/DOPEN-DATESTAMP.patch"
+          git -C upstream apply "$GITHUB_WORKSPACE/vendor/libpfs3/DOPEN-DATESTAMP.patch"
+          cp tests/shim/fuse3/fuse.h upstream/tests/shim/fuse3/fuse.h
       - name: Install elementary OS 8 dependencies and verify FUSE
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential dpkg-dev meson ninja-build pkg-config libgtk-4-dev libfuse3-dev fuse3 libxml2-dev libarchive-dev zlib1g-dev libcurl4-openssl-dev libx11-dev xdotool python3-dev python3-gi python3-gi-cairo gir1.2-gtk-4.0 python3-pyftpdlib xvfb xauth dbus-x11
           if [ ! -c /dev/fuse ]; then sudo modprobe fuse || true; fi
           test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse
+      - name: Early native application compile
+        run: meson setup build --prefix=/usr && ninja -C build
       - name: WHDGet source and GTK regression
         run: |
           mkdir -p collection/vendor
@@ -56,6 +63,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev5-pfs3aio26-elementary-amd64
+          name: DOpen-2.0-dev6-dopus4-pfs3aio26-elementary-amd64
           path: dist/
           if-no-files-found: error

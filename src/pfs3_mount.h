@@ -19,6 +19,11 @@ void dopen_pfs3_manager_free(DOpenPFS3Manager *manager);
 gboolean dopen_pfs3_is_image(GFile *file);
 /* Refuse stale or replaced DOpen-managed mount paths, including after eject. */
 gboolean dopen_pfs3_check_file(GFile *file, GError **error);
+/* True even if the managed path has become stale; never fall back to
+ * sidecar or Linux operations on this path without checking its mount. */
+gboolean dopen_pfs3_is_managed_path(GFile *file);
+/* Owned current mount root, or NULL for stale, unmounted or non-PFS paths. */
+GFile *dopen_pfs3_get_mount_root(GFile *file);
 
 /* Double/right click path: open with a verified backup by default, asking only when an RDB has
  * several PFS3 partitions. */

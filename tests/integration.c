@@ -84,6 +84,13 @@ int main(int argc,char **argv)
     g_assert_true(g_file_load_contents(file,NULL,&contents,NULL,NULL,&error));
     g_assert_no_error(error);
     g_assert_cmpstr(contents,==,"original");
+    struct timespec stamp[2]={{.tv_nsec=UTIME_OMIT},{.tv_sec=946684800,.tv_nsec=340000000}};
+    g_assert_cmpint(utimensat(AT_FDCWD,g_file_peek_path(file),stamp,0),==,0);
+    struct stat stamped;
+    g_assert_cmpint(stat(g_file_peek_path(file),&stamped),==,0);
+    g_assert_cmpint(stamped.st_mtim.tv_sec,==,946684800);
+    g_assert_cmpint(stamped.st_mtim.tv_nsec,==,340000000);
+    g_print("PASS real mounted native DateStamp\n");
     g_assert_cmpint(symlink(g_file_peek_path(image), "same-image.hdf"), ==, 0);
     g_autoptr(GFile) alias = g_file_new_for_path("same-image.hdf");
     g_assert_true(dopen_pfs3_browse(m,alias,right));

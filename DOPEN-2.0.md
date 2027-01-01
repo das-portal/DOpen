@@ -53,3 +53,24 @@ standalone WHDGet preferences only if no integrated settings exist; it saves
 to DOpen’s separate settings file. Existing mount locks prevent concurrent writes.
 The Files mount layer protects the hidden Linux directory and rejects stale
 mount paths if a helper disconnects. Always check the HDF after unexpected loss.
+
+## DOpus 4-oriented workflow (dev6 candidate)
+
+The Files workspace uses the classic command shortcuts as defaults. Space
+switches the active lister, Enter focuses its path, Alt+Left/Right navigates
+directory history, and arrows scroll rather than changing selection. Click
+an item to toggle selection, double-click to open, or paint across multiple
+rows. Ctrl-drag copies, Ctrl+Shift-drag requests a move; horizontal drawer
+gesture opens a drawer in the other lister. The two button banks offer a
+left/right action and live shortcuts in the tooltip. Configure (F10) edits
+shortcuts and banks; conflicts are rejected and old custom button definitions
+are kept in an imported bank. Linux-specific extras remain available.
+
+This is a candidate, not a claim of identical behaviour to every DOpus 4
+configuration. Add Icon uses a user-supplied compatible .info template;
+Play and Show use configured Linux applications and Loop Play uses ffplay.
+Check Fit is an approximate content-byte comparison, not a guarantee of
+allocation. The native DateStamp extension is a tracked patch over the same
+qualified 0.20.0-dev1 source pin; the actual '26 native handler bytes are
+unchanged. All workflows must pass elementary qualification before installing
+the dev6 package. The unpatched dev5 remains separate.

@@ -33,11 +33,21 @@ sudo dpkg -i dist/*.deb
 cc -std=c11 -Wno-deprecated-declarations -Isrc tests/integration.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/integration
 cc -std=c11 -Wno-deprecated-declarations -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
 cc -std=c11 -Wno-deprecated-declarations -Isrc tests/workspaces.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -o build/workspaces
+cc -std=c11 -Wno-deprecated-declarations -Isrc tests/lister_compat.c src/{drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/lister-compat
+cc -std=c11 -Wno-deprecated-declarations -Isrc tests/compat_workflow.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -o build/compat-workflow
+cc -std=c11 -O2 -D_FILE_OFFSET_BITS=64 -Itests/shim -Ivendor/libpfs3 tests/pfs_datestamp.c vendor/libpfs3/{pfs3,pfs3_write,pfs3_transaction}.c -pthread -o build/pfs-datestamp
+timeout 90 xvfb-run -a dbus-run-session build/lister-compat
+timeout 90 xvfb-run -a dbus-run-session build/compat-workflow
 timeout 90 xvfb-run -a dbus-run-session build/operations-regression
 for profile in CLASSIC LARGE_FILE INDEXED INDEXED_LARGE_FILE; do
     image="$scratch/profile-$profile.hdf"
     python3 -c "import sys; sys.path.insert(0,'$upstream/gui'); import hdf; hdf.create('$image',[('Work',64,False)],profile=hdf.$profile)"
     timeout 90 xvfb-run -a dbus-run-session build/integration "$image"
+    stamp="$scratch/stamp-$profile.hdf"
+    python3 -c "import sys; sys.path.insert(0,'$upstream/gui'); import hdf; hdf.create('$stamp',[('Stamp',64,False)],profile=hdf.$profile)"
+    build/pfs-datestamp "$stamp" 1
+    "$upstream/pfs3tool" verify "$stamp" --partition 1
+    "$upstream/extras/pfs3check-0.15.0/build/pfs3check" --partition 1 "$stamp"
     test "$("$upstream/pfs3rw" cat "$image" /DOpenTest)" = original
     test ! -s "$image.pfs3-undo"
     "$upstream/pfs3tool" verify "$image" --partition 1
