@@ -1,7 +1,7 @@
 name: DOpen 2.0 elementary qualification
 on:
   push:
-    branches: ["dev/2.0-integrated"]
+    branches: ["dev/2.0-pfs3aio26"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,9 +14,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: das-portal/LibPFS3
-          ref: 60e9440c33468e4c705920af7bd20125000b5108
+          ref: 4c16897793c22fa4dcd8fa3d977c0a0227e6f74d
           path: upstream
           persist-credentials: false
+      - name: Verify exact qualified handler bundle
+        run: |
+          (cd disk/handlers && sha256sum -c SHA256SUMS)
+          cmp disk/handlers/SHA256SUMS upstream/gui/handlers/SHA256SUMS
       - name: Install elementary OS 8 dependencies and verify FUSE
         run: |
           sudo apt-get update
@@ -52,6 +56,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev3-elementary-amd64
+          name: DOpen-2.0-dev4-pfs3aio26-elementary-amd64
           path: dist/
           if-no-files-found: error

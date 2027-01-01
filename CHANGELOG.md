@@ -1,3 +1,9 @@
+## 2.0.0~dev4 — PFS3AIO Revision '26 development qualification
+
+- Adopt the exact qualified AmiKit native handlers via LibPFS3 0.20.0-dev1; retain DOpen's private tool paths and earlier handler recognition.
+- Existing HDFs are not upgraded automatically. Keep independent backups and mutually exclusive emulator/Linux access.
+- Qualification of the integrated GTK4 workflow is required before use on valuable images.
+
 # Directory Open changelog
 
 ## 2.0.0~dev3 — Integration feedback

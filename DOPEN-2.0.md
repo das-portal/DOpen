@@ -18,7 +18,7 @@ user-created verified backup before writable access.
 
 ## Resize audit
 
-LibPFS3 at 60e9440c33468e4c705920af7bd20125000b5108 exposes creation, file
+LibPFS3 at 4c16897793c22fa4dcd8fa3d977c0a0227e6f74d exposes creation, file
 truncation, read/write, metadata, sync and verification APIs; no existing
 HDF container resize, RDB repartition, volume shrink/grow, move or repair API
 exists. AmiDisk's resize_row only edits the proposed new-image layout.
