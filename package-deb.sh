@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=2.0.0~dev1+ubuntu24.04
+version=2.0.0~dev2+ubuntu24.04
 . /etc/os-release
 if [[ "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" != noble || "$(dpkg --print-architecture)" != amd64 ]]; then
   echo 'The 2.0 development package must be built on Ubuntu 24.04 amd64 (elementary OS 8 base).' >&2
@@ -9,6 +9,9 @@ if [[ "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" != noble || "$(dpkg --print-ar
 fi
 architecture=$(dpkg --print-architecture)
 project_root=$(pwd)
+if [[ -z "${DOPEN_COLLECTION_SOURCE:-}" && -f "$project_root/collection/Makefile" ]]; then
+  DOPEN_COLLECTION_SOURCE="$project_root/collection"
+fi
 stage="$project_root/package-root"
 output="$project_root/dist/dopen_${version}_${architecture}.deb"
 
@@ -29,8 +32,7 @@ DESTDIR="$stage" meson install -C build
 disk="$stage/usr/lib/dopen/disk"
 ln -s ../../../bin/dopen-pfs3fs "$disk/dopen-pfs3fs"
 ln -s dopen-pfs3fs "$disk/fusepfs3"
-# When building in private qualification, add the installed WHDGet component.
-# Never pull its source into this public repository.
+# Build the source-integrated WHDGet component in the same elementary package.
 if [[ -n "${DOPEN_COLLECTION_SOURCE:-}" ]]; then
   component=$(realpath "$DOPEN_COLLECTION_SOURCE")
   make -C "$component" -j2 whdget.so whdget-drive-copy

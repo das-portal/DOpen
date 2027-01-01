@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(pwd)
+if [[ -z "${DOPEN_COLLECTION_SOURCE:-}" && -f "$repo/collection/Makefile" ]]; then
+    export DOPEN_COLLECTION_SOURCE="$repo/collection"
+fi
 upstream=$1
 test -d "$upstream"
 export XDG_CONFIG_HOME=$(mktemp -d)

@@ -4,3 +4,12 @@
 /upstream/
 __pycache__/
 *.pyc
+
+/collection/vendor/
+/collection/whdget
+/collection/whdget-gtk
+/collection/whdget.so
+/collection/whdget-drive-copy
+/collection/test-*
+/collection/dist/
+/qualification-evidence/

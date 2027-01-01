@@ -28,10 +28,12 @@ qualified format/geometry/bitmap migration implementation.
 
 ## Collection component
 
-WHDGet is a private project. DOpen's host loads the installed versioned GTK
-module from /usr/lib/dopen/whdget.so. No private WHDGet source or binaries
-belong in the public DOpen repository. The private build supplies the module,
-drive export script and copy helper in the same package; all image tools
+The WHDGet integrated component source is published on this development
+branch with the owner's explicit permission, under collection/. Its original
+repository history and unrelated material remain separate. DOpen's host
+loads the installed versioned GTK module from /usr/lib/dopen/whdget.so.
+The combined build supplies the module, drive export script and copy helper
+in the same package; all image tools
 resolve to DOpen's pinned LibPFS3 build. WHDGet's own writable sessions close
 before DOpen can quit. Eject a drive from Files before opening it as an HDF
 destination in WHDGet. Advisory locks cannot arbitrate against emulators that
