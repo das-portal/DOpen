@@ -14,6 +14,7 @@ static GtkWidget *command_button(GtkWidget *w,const char *command)
 }
 static GtkWidget *menu(AppState *s,DOpenLister *l,const char *name)
 {
+    g_print("Right click %s: %s\n",dopen_lister_get_title(l),name?name:"blank");
     Point p=name?row_point(s,l,name):blank_point(s,l);
     gulong xid=gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(s->window)));
     g_autofree char *command=g_strdup_printf("xdotool windowfocus %lu mousemove --window %lu %d %d click 3",xid,xid,p.x,p.y);
@@ -29,6 +30,7 @@ static GtkWidget *menu(AppState *s,DOpenLister *l,const char *name)
 }
 static void activate(GtkWidget *popover,const char *command)
 {
+    g_print("Context action %s\n",command);
     GtkWidget *button=command_button(popover,command);
     g_assert_nonnull(button);g_assert_true(gtk_widget_get_sensitive(button));
     g_signal_emit_by_name(button,"clicked");settle();

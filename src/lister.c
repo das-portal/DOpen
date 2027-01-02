@@ -804,7 +804,18 @@ static void context_closed(GtkPopover *popover, gpointer opaque)
 
 static void close_context(DOpenLister *self)
 {
-    if(self->context_popover) gtk_popover_popdown(GTK_POPOVER(self->context_popover));
+    if(!self->context_popover)return;
+    /* An explicit action or navigation must not leave an animating popover
+     * in the lister: a subsequent right click would otherwise only dismiss
+     * the stale menu. Auto-dismiss is handled by context_closed. */
+    GtkWidget *popover=g_object_ref(self->context_popover);
+    self->context_popover=NULL;
+    g_clear_object(&self->context_directory);
+    g_clear_pointer(&self->context_files,g_ptr_array_unref);
+    g_signal_handlers_disconnect_by_func(popover,G_CALLBACK(context_closed),self);
+    gtk_popover_popdown(GTK_POPOVER(popover));
+    if(gtk_widget_get_parent(popover))gtk_widget_unparent(popover);
+    g_object_unref(popover);
 }
 
 static void context_clicked(GtkButton *button,gpointer opaque)
@@ -847,6 +858,7 @@ static void context_action(DOpenLister *self,GtkWidget *box,const char *label,co
     GtkWidget *button=gtk_button_new_with_label(label);
     gtk_widget_add_css_class(button,"flat");
     gtk_widget_set_halign(button,GTK_ALIGN_FILL);
+    gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(button))),0.0f);
     gtk_widget_set_sensitive(button,enabled);
     g_object_set_data(G_OBJECT(button),"dopen-command",(gpointer)command);
     g_signal_connect(button,"clicked",G_CALLBACK(context_clicked),self);
