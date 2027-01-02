@@ -2027,7 +2027,13 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
                         g_autofree char *signature=file_signature(target,NULL);
                         undo_entry_add(undo,UNDO_DELETE_CREATED,path,NULL,signature);
                         result=TRANSFER_DONE;
+                    } else {
+                        /* run_sync already presented a useful error. */
+                        result=TRANSFER_CANCELLED;
                     }
+                } else if(!error) {
+                    g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_NOT_SUPPORTED,
+                                        "A local drawer and Directory Open's archive helper are required.");
                 }
             } else if (valid_new_item_name(name, &error) &&
                 create_empty_item_direct(target,directory_item,undo,&error)) {
@@ -6984,6 +6990,10 @@ static void clipboard_paste_done(GObject *object,GAsyncResult *result,gpointer o
     DOpenOperationContext *ctx=data->ctx;
     g_autoptr(GError) error=NULL;
     const GValue *value=gdk_clipboard_read_value_finish(GDK_CLIPBOARD(object),result,&error);
+    if(!gtk_widget_get_visible(GTK_WIDGET(data->window))) {
+        g_object_unref(data->directory);g_object_unref(data->window);g_free(data);
+        return;
+    }
     g_autoptr(GFile) current=dopen_lister_get_current_dir(data->lister);
     if(!value || !current || !g_file_equal(current,data->directory) || dopen_lister_is_read_only(data->lister)) {
         status(ctx,error?"Clipboard does not contain available files.":"Paste cancelled: destination changed or is read-only.");
@@ -7022,12 +7032,12 @@ static void clipboard_paste(DOpenOperationContext *ctx)
                                     clipboard_paste_done,data);
 }
 
-typedef struct { DOpenOperationContext *ctx; GFile *archive; } AddLhaData;
+typedef struct { DOpenOperationContext *ctx; GFile *archive; GtkWindow *window; } AddLhaData;
 static void add_lha_response(GtkNativeDialog *dialog,int response,gpointer opaque)
 {
     AddLhaData *data=opaque;
     DOpenOperationContext *ctx=data->ctx;
-    if(response==GTK_RESPONSE_ACCEPT) {
+    if(response==GTK_RESPONSE_ACCEPT && gtk_widget_get_visible(GTK_WIDGET(data->window))) {
         g_autoptr(GError) error=NULL;
         g_autofree char *path=g_file_get_path(data->archive);
         g_autofree char *helper=g_find_program_in_path("dopen-lha-helper");
@@ -7052,7 +7062,7 @@ static void add_lha_response(GtkNativeDialog *dialog,int response,gpointer opaqu
     }
     gtk_native_dialog_destroy(dialog);
     g_object_unref(dialog);
-    g_object_unref(data->archive);g_free(data);
+    g_object_unref(data->archive);g_object_unref(data->window);g_free(data);
 }
 
 static void add_lha(DOpenOperationContext *ctx)
@@ -7068,6 +7078,7 @@ static void add_lha(DOpenOperationContext *ctx)
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(chooser),TRUE);
     AddLhaData *data=g_new0(AddLhaData,1);
     data->ctx=ctx;data->archive=g_object_ref(g_ptr_array_index(selected,0));
+    data->window=g_object_ref(ctx->window);
     g_signal_connect(chooser,"response",G_CALLBACK(add_lha_response),data);
     gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
 }

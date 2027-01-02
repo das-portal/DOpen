@@ -67,10 +67,22 @@ jobs:
           timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui
           timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui dark
           timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui light
+      - name: Installed LHA and document workflows
+        id: lha
+        run: |
+          command -v lhasa
+          readlink -f "$(command -v lha)"
           /usr/bin/python3 tests/dev11_lha.py /usr/bin/dopen-lha-helper lhasa-corpus/test/archives
+      - name: Installed GTK context menu acceptance
+        if: success() || steps.lha.outcome == 'failure'
+        env:
+          GTK_A11Y: none
+          GDK_BACKEND: x11
+        run: |
           cc -std=c11 -Wno-deprecated-declarations -Isrc tests/dev11_context.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -o build/dev11-context
           timeout 120 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev11-context
-          (cd dist && sha256sum *.deb > SHA256SUMS)
+      - name: Record package checksum
+        run: (cd dist && sha256sum *.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         if: success()
         with:

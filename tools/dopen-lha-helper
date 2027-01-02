@@ -174,6 +174,7 @@ def parse(path):
             raw=exts.get(1,(raw,0))[0]
             raw, _, inline_comment=raw.partition(b"\0")
             folder=exts.get(2,(b"",0))[0].replace(b"\xff",b"/").rstrip(b"/\\")
+            directory_only=bool(folder and not raw)
             if folder:
                 raw=folder+(b"/"+raw if raw else b"")
             name=safe_name(raw)
@@ -196,7 +197,7 @@ def parse(path):
             if method==b"-lhd-" and (packed or size):
                 raise ValueError("Invalid LHA directory entry")
             # Some old Amiga LHAs encode empty directories as lh0 with a trailing slash.
-            if amiga and method==b"-lh0-" and not size and not packed and raw.endswith((b"/",b"\\",b"\xff")):
+            if amiga and method==b"-lh0-" and not size and not packed and (directory_only or raw.endswith((b"/",b"\\",b"\xff"))):
                 method=b"-lhd-"
             key=name.casefold()
             if key in names:
@@ -285,7 +286,7 @@ def unpack(path, entries, output=None):
         compressed=[(i,e) for i,e in enumerate(entries) if not e.directory and e.method not in (b"-lh0-",b"-lz4-")]
         with open(path,"rb") as src:
             if compressed:
-                tool=shutil.which("lha")
+                tool=shutil.which("lhasa")
                 if not tool:
                     raise ValueError("Install lhasa to decode compressed LHA archives")
                 clean=work/"streams.lha"
@@ -375,6 +376,7 @@ def source_metadata(path):
             except ValueError:
                 pass
             return stamp,attr,line[32:]
+        raise ValueError(f"Cannot interpret Amiga metadata companion: {side}")
     if path.is_file():
         mode=path.stat().st_mode
         attr=(0 if mode&stat.S_IRUSR else 8)|(0 if mode&stat.S_IWUSR else 4)|(0 if mode&stat.S_IXUSR else 2)
@@ -540,7 +542,9 @@ def main(argv):
         if action=="list":
             for e in entries:
                 extra=f"   {e.comment}" if e.comment else ""
-                print(f"{e.method.decode()} {e.size:>12}  {e.name}{'/' if e.directory else ''}{extra}")
+                date=dt.datetime.fromtimestamp(e.timestamp,UTC).strftime("%Y-%m-%d %H:%M:%S") if e.timestamp is not None else "                   "
+                flags="".join(c if bool(e.protection & (1<<(7-i))) == (i<4) else "-" for i,c in enumerate("hsparwed")) if e.protection is not None else "        "
+                print(f"{e.method.decode()} {e.size:>12}  {date}  {flags}  {e.name}{'/' if e.directory else ''}{extra}")
             print(f"{len(entries)} member(s)")
         elif action in ("test","extract"):
             unpack(path,entries,args[0] if action=="extract" else None)

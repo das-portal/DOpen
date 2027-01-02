@@ -798,7 +798,7 @@ static void context_closed(GtkPopover *popover, gpointer opaque)
         self->context_popover=NULL;
         g_clear_object(&self->context_directory);
         g_clear_pointer(&self->context_files,g_ptr_array_unref);
-        gtk_widget_unparent(GTK_WIDGET(popover));
+        if(gtk_widget_get_parent(GTK_WIDGET(popover)))gtk_widget_unparent(GTK_WIDGET(popover));
     }
 }
 

@@ -68,6 +68,17 @@ int main(void)
     g_autoptr(GSubprocess) process=g_subprocess_newv(args,G_SUBPROCESS_FLAGS_NONE,NULL);
     g_assert_true(g_subprocess_wait_check(process,NULL,NULL));
     gtk_init();
+    /* Use a harmless private desktop handler rather than a real GUI editor. */
+    g_autofree char *viewer=g_build_filename(root,"viewer",NULL),*opened=g_build_filename(root,"opened",NULL);
+    g_autofree char *quoted=g_shell_quote(opened);
+    g_autofree char *script=g_strdup_printf("#!/bin/sh\nprintf '%%s' \"$1\" > %s\n",quoted);
+    g_assert_true(g_file_set_contents(viewer,script,-1,NULL));
+    g_assert_cmpint(g_chmod(viewer,0700),==,0);
+    g_autoptr(GError) app_error=NULL;
+    g_autoptr(GAppInfo) app=g_app_info_create_from_commandline(viewer,"Dev11 fixture viewer",G_APP_INFO_CREATE_NONE,&app_error);
+    g_assert_no_error(app_error);g_assert_nonnull(app);
+    g_assert_true(g_app_info_set_as_default_for_type(app,"text/plain",&app_error));
+    g_assert_no_error(app_error);
     AppState s={0};s.window=gtk_window_new();g_object_set_data(G_OBJECT(s.window),"dopen-state",&s);
     s.left=dopen_lister_new("Left",left,FALSE,on_lister_active,&s);
     s.right=dopen_lister_new("Right",right,FALSE,on_lister_active,&s);
@@ -81,6 +92,12 @@ int main(void)
     gtk_window_set_child(GTK_WINDOW(s.window),paned);gtk_window_set_default_size(GTK_WINDOW(s.window),1400,950);
     gtk_window_present(GTK_WINDOW(s.window));settle();on_lister_active(s.left,&s);
 
+    Point filepoint=row_point(&s,s.left,"alpha.txt");
+    gulong xid=gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(s.window)));
+    g_autofree char *doubleclick=g_strdup_printf("xdotool windowfocus %lu mousemove --window %lu %d %d click --repeat 2 --delay 75 1",xid,xid,filepoint.x,filepoint.y);
+    input(doubleclick);
+    g_autofree char *alpha=g_build_filename(left,"alpha.txt",NULL);
+    expect(root,"opened",alpha);
     dopen_lister_select_all(s.left);
     GtkWidget *p=menu(&s,s.left,"alpha.txt");
     g_autoptr(GPtrArray) selected=dopen_lister_get_selected_files(s.left);
@@ -97,6 +114,18 @@ int main(void)
     GtkDialog *dialog=dialog_with(NULL);
     g_assert_true(GTK_IS_APP_CHOOSER_DIALOG(dialog));
     gtk_dialog_response(dialog,GTK_RESPONSE_CANCEL);settle();
+    p=menu(&s,s.left,"alpha.txt");activate(p,"copy");
+    expect(right,"alpha.txt","alpha");undo(&s);expect(right,"alpha.txt",NULL);
+    p=menu(&s,s.left,"alpha.txt");activate(p,"move");
+    expect(right,"alpha.txt","alpha");expect(left,"alpha.txt",NULL);
+    undo(&s);expect(right,"alpha.txt",NULL);expect(left,"alpha.txt","alpha");
+    p=menu(&s,s.left,"alpha.txt");activate(p,"info");
+    dialog=dialog_with(NULL);gtk_dialog_response(dialog,GTK_RESPONSE_CLOSE);settle();
+    p=menu(&s,s.left,"alpha.txt");activate(p,"rename");
+    dialog=dialog_with(NULL);gtk_dialog_response(dialog,GTK_RESPONSE_CANCEL);settle();
+    p=menu(&s,s.left,"alpha.txt");activate(p,"delete");
+    dialog=dialog_with(NULL);gtk_dialog_response(dialog,GTK_RESPONSE_OK);settle();
+    expect(left,"alpha.txt",NULL);undo(&s);expect(left,"alpha.txt","alpha");
     p=menu(&s,s.left,"alpha.txt");activate(p,"clipboardcopy");
     p=menu(&s,s.right,NULL);activate(p,"clipboardpaste");
     expect(right,"alpha.txt","alpha");undo(&s);expect(right,"alpha.txt",NULL);
@@ -118,11 +147,16 @@ int main(void)
     p=menu(&s,s.right,NULL);activate(p,"newarchive");accept_name("Empty");
     g_autofree char *empty=g_build_filename(right,"Empty.lha",NULL);g_assert_true(g_file_test(empty,G_FILE_TEST_EXISTS));
     p=menu(&s,s.right,NULL);g_assert_nonnull(command_button(p,"terminal"));activate(p,"refresh");
+    p=menu(&s,s.left,"beta.txt");activate(p,"createarchive");
+    dialog=dialog_with("dopen-create-archive-data");
+    gtk_dialog_response(dialog,GTK_RESPONSE_OK);settle();
+    g_autofree char *created=g_build_filename(left,"beta.lha",NULL);
+    g_assert_true(g_file_test(created,G_FILE_TEST_EXISTS));
     p=menu(&s,s.left,"Drawer");activate(p,"contextopen");
     g_autoptr(GFile) current=dopen_lister_get_current_dir(s.left);
     g_autofree char *base=g_file_get_basename(current);g_assert_cmpstr(base,==,"Drawer");
     dopen_lister_open_path(s.left,left);settle();
-    puts("PASS real GTK row/blank menus, both listers, single/multiple selection, Open With, clipboard/paste/Undo, all creation actions and drawer Open");
+    puts("PASS real GTK row/blank menus, both listers, single/multiple selection, Linux default double click, Open With, context Copy/Move/Trash/Undo, Properties/Rename, clipboard/paste/Undo, valid creation actions and drawer Open");
 
     p=menu(&s,s.left,"Sample.lha");
     g_assert_nonnull(command_button(p,"addlha"));g_assert_nonnull(command_button(p,"testarc"));

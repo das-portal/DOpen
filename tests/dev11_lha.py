@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (source/"My Drawer.uaem").write_text("----rwed 2020-01-02 03:04:05.00 Drawer note\n")
     (source/"My Drawer.info").write_bytes(b"icon fixture")
     (source/"add.txt").write_text("second entry")
-    for mode in (["store","compress"] if shutil.which("jlha") and shutil.which("lha") else ["store"]):
+    for mode in (["store","compress"] if shutil.which("jlha") and shutil.which("lhasa") else ["store"]):
         archive=root/(mode+".lha")
         run("create",archive,mode,folder)
         before=digest(archive)
@@ -111,10 +111,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
 if len(sys.argv)>2:
     corpus=Path(sys.argv[2])
-    for rel in ("lha_amiga_122/level0.lzh","lha_amiga_122/level1.lzh","lha_amiga_122/level2.lzh","lha_amiga_122/lh0.lzh","lha_amiga_122/lh1.lzh","lha_amiga_122/lh4.lzh","lha_amiga_122/lh5.lzh","lha_amiga_212/level0.lzh","lha_amiga_212/level1.lzh","lha_amiga_212/level2.lzh","lha_amiga_212/lh6.lzh"):
+    for rel in ("lha_amiga_122/level0.lzh","lha_amiga_122/level1.lzh","lha_amiga_122/level2.lzh","lha_amiga_122/lh0.lzh","lha_amiga_122/lh1.lzh","lha_amiga_122/lh4.lzh","lha_amiga_122/lh5.lzh","lha_amiga_122/lh0_dirs_bug.lzh","lha_amiga_212/level0.lzh","lha_amiga_212/level1.lzh","lha_amiga_212/level2.lzh","lha_amiga_212/lh6.lzh"):
         path=corpus/rel
         run("test",path)
         with tempfile.TemporaryDirectory() as tmp:
             run("extract",path,tmp)
             assert list(Path(tmp).rglob("*"))
+            if rel.endswith("lh0_dirs_bug.lzh"):
+                assert (Path(tmp)/"MainDir/02_EmptyDir").is_dir()
         print("PASS genuine Amiga LhA",rel)
