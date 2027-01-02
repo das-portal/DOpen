@@ -1890,6 +1890,8 @@ typedef struct {
     DOpenOperationContext *ctx;
     const char *kind;
     GtkWidget *entry;
+    DOpenLister *lister;
+    GFile *directory;
 } TextDialogData;
 
 static gboolean
@@ -1966,14 +1968,24 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
 
     if (response == GTK_RESPONSE_OK) {
         const char *name = gtk_editable_get_text(GTK_EDITABLE(data->entry));
-        g_autoptr(GFile) directory = dopen_lister_get_current_dir(ctx->active);
+        g_autofree char *typed_name=NULL;
+        const char *extension=g_str_equal(data->kind,"text")?".txt":g_str_equal(data->kind,"docx")?".docx":g_str_equal(data->kind,"odt")?".odt":NULL;
+        g_autofree char *lower=g_ascii_strdown(name,-1);
+        if(*name && extension && !g_str_has_suffix(lower,extension)) {
+            typed_name=g_strconcat(name,extension,NULL);name=typed_name;
+        }
+        if(*name && g_str_equal(data->kind,"newarchive") && !strchr(name,'.')) {
+            typed_name=g_strconcat(name,".lha",NULL);name=typed_name;
+        }
+        g_autoptr(GFile) directory = dopen_lister_get_current_dir(data->lister);
         g_autoptr(GFile) target = NULL;
         g_autoptr(GError) error = NULL;
         ConflictState conflicts = {0};
         UndoEntry *undo = NULL;
         TransferResult result = TRANSFER_FAILED;
 
-        if (directory != NULL && name != NULL && *name != '\0')
+        if (directory && data->directory && g_file_equal(directory,data->directory) &&
+            !dopen_lister_is_read_only(data->lister) && valid_new_item_name(name,&error))
             target = g_file_get_child(directory, name);
 
         if (target == NULL) {
@@ -2005,12 +2017,21 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
         } else {
             gboolean directory_item = g_strcmp0(data->kind, "drawer") == 0;
             undo = undo_entry_new(directory_item ? "New Dir" : "New File");
-            if (valid_new_item_name(name, &error) &&
-                create_empty_item_direct(target,
-                                         directory_item,
-                                         undo,
-                                         &error)) {
-                result = TRANSFER_DONE;
+            if(valid_new_item_name(name,&error) && (g_str_equal(data->kind,"docx") ||
+                g_str_equal(data->kind,"odt") || g_str_equal(data->kind,"newarchive"))) {
+                g_autofree char *path=g_file_get_path(target);
+                g_autofree char *helper=g_find_program_in_path("dopen-lha-helper");
+                if(path && helper && operation_check_file(target,&error)) {
+                    char *argv[]={helper,"new",path,(char *)(g_str_equal(data->kind,"newarchive")?"archive":data->kind),NULL};
+                    if(run_sync(ctx,NULL,argv,"Could not create item",NULL)) {
+                        g_autofree char *signature=file_signature(target,NULL);
+                        undo_entry_add(undo,UNDO_DELETE_CREATED,path,NULL,signature);
+                        result=TRANSFER_DONE;
+                    }
+                }
+            } else if (valid_new_item_name(name, &error) &&
+                create_empty_item_direct(target,directory_item,undo,&error)) {
+                result=TRANSFER_DONE;
             }
         }
 
@@ -2042,6 +2063,7 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
     }
 
     gtk_window_destroy(GTK_WINDOW(dialog));
+    g_clear_object(&data->directory);
     g_free(data);
 }
 
@@ -2290,6 +2312,15 @@ show_text_dialog(DOpenOperationContext *ctx,
     data->ctx = ctx;
     data->kind = kind;
     data->entry = entry;
+    data->lister=ctx->active;
+    data->directory=dopen_lister_get_current_dir(ctx->active);
+    const char *suggested=g_str_equal(kind,"text")?"Untitled.txt":g_str_equal(kind,"docx")?"Untitled.docx":
+        g_str_equal(kind,"odt")?"Untitled.odt":g_str_equal(kind,"newarchive")?"Archive.lha":NULL;
+    if(suggested) {
+        gtk_editable_set_text(GTK_EDITABLE(entry),suggested);
+        gtk_editable_select_region(GTK_EDITABLE(entry),0,strchr(suggested,'.')-suggested);
+    }
+    if(g_str_equal(kind,"newarchive"))gtk_entry_set_placeholder_text(GTK_ENTRY(entry),"Name ending .lha, .zip or .tar.gz");
     g_signal_connect(dialog,
                      "response",
                      G_CALLBACK(text_dialog_response),
@@ -4584,25 +4615,10 @@ archive_command_with_password(DOpenOperationContext *ctx,
             return TRUE;
         }
 
-        g_autofree char *lha = g_find_program_in_path("lha");
-        if (lha == NULL)
-            lha = g_find_program_in_path("jlha");
-        if (lha != NULL) {
-            char *argv[] = {
-                lha,
-                g_strcmp0(action, "test") == 0 ? "tq" : "lq",
-                archive_path,
-                NULL
-            };
-            return run_sync(ctx,
-                            NULL,
-                            argv,
-                            g_strcmp0(action, "test") == 0
-                                ? "LHA test failed"
-                                : "Could not list LHA",
-                            output);
-        }
-        /* 7-Zip and bsdtar can read LHA when lhasa is unavailable. */
+        g_autofree char *helper=g_find_program_in_path("dopen-lha-helper");
+        if(!helper) {alert(ctx,"LHA operation","Directory Open's LHA helper is missing.");return FALSE;}
+        char *argv[]={helper,(char *)action,archive_path,NULL};
+        return run_sync(ctx,NULL,argv,"LHA operation failed",output);
     }
 
     if (seven_zip != NULL) {
@@ -5157,7 +5173,7 @@ extract_dialog_data_free(gpointer user_data)
 static void
 show_extract_dialog(DOpenOperationContext *ctx,
                     GPtrArray *selected,
-                    ArchiveDestinationMode initial_mode)
+                    ArchiveDestinationMode initial_mode, int containing_preset)
 {
     static const char *destinations[] = {
         "Opposite lister",
@@ -5229,7 +5245,7 @@ show_extract_dialog(DOpenOperationContext *ctx,
     check = gtk_check_button_new_with_label(
         "Create a folder named after each archive");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(check),
-                                extraction_containing_folder_default);
+                                containing_preset<0 ? extraction_containing_folder_default : containing_preset);
     gtk_box_append(GTK_BOX(box), check);
 
     advanced = gtk_expander_new("Advanced options");
@@ -5300,7 +5316,7 @@ do_archive_read_files(DOpenOperationContext *ctx,
         show_extract_dialog(ctx, archives,
                             extract_here
                                 ? ARCHIVE_DESTINATION_CURRENT
-                                : ARCHIVE_DESTINATION_OPPOSITE);
+                                : ARCHIVE_DESTINATION_OPPOSITE,-1);
         return;
     }
 
@@ -5572,8 +5588,9 @@ update_create_format_options(CreateArchiveDialogData *data)
     gboolean seven_zip_format = format == ARCHIVE_FORMAT_7Z;
     gboolean modern_format = format == ARCHIVE_FORMAT_ZIP || seven_zip_format;
 
-    gtk_widget_set_sensitive(data->compression_dropdown,
-                             format != ARCHIVE_FORMAT_LHA);
+    gtk_widget_set_sensitive(data->compression_dropdown,TRUE);
+    gtk_widget_set_tooltip_text(data->compression_dropdown,format==ARCHIVE_FORMAT_LHA?
+        "Store uses no compression; the other levels use standard LHA compression.":NULL);
     gtk_widget_set_sensitive(data->password_entry, modern_format);
     gtk_widget_set_sensitive(data->encrypt_names_check, seven_zip_format);
     gtk_widget_set_sensitive(data->split_entry, modern_format);
@@ -5720,16 +5737,12 @@ create_archive_from_dialog(CreateArchiveDialogData *data)
 
     switch (format) {
     case ARCHIVE_FORMAT_LHA:
-        tool = g_find_program_in_path("jlha");
-        if (tool == NULL) {
-            alert(ctx,
-                  "LHA creator missing",
-                  "Install jlha-utils to create Amiga-compatible LHA archives.");
-            return FALSE;
-        }
-        g_ptr_array_add(argv, g_strdup(tool));
-        g_ptr_array_add(argv, g_strdup("a1"));
-        g_ptr_array_add(argv, g_strdup(archive_path));
+        tool=g_find_program_in_path("dopen-lha-helper");
+        if(!tool) {alert(ctx,"LHA creator missing","Directory Open's LHA helper is missing.");return FALSE;}
+        g_ptr_array_add(argv,g_strdup(tool));
+        g_ptr_array_add(argv,g_strdup("create"));
+        g_ptr_array_add(argv,g_strdup(archive_path));
+        g_ptr_array_add(argv,g_strdup(compression==ARCHIVE_COMPRESSION_STORE?"store":"compress"));
         break;
 
     case ARCHIVE_FORMAT_ZIP:
@@ -5799,7 +5812,7 @@ create_archive_from_dialog(CreateArchiveDialogData *data)
                        "Archive creation failed",
                        NULL);
     if (!success) {
-        remove_archive_outputs(archive_path);
+        if(format!=ARCHIVE_FORMAT_LHA)remove_archive_outputs(archive_path);
         return FALSE;
     }
 
@@ -6089,22 +6102,13 @@ do_archive_make_lha(DOpenOperationContext *ctx)
         return;
     }
 
-    jlha = g_find_program_in_path("jlha");
-    if (jlha == NULL) {
-        alert(ctx,
-              "LHA creator missing",
-              "Install jlha-utils to create Amiga-compatible LHA archives:\n\n"
-              "sudo apt install jlha-utils\n\n"
-              "The lhasa package can browse and extract LHA files, but cannot create them.");
-        return;
-    }
-
-    argv = g_ptr_array_new_with_free_func(g_free);
-    g_ptr_array_add(argv, g_strdup(jlha));
-    /* Level 1 keeps broad Amiga compatibility but stores long paths in
-     * extended headers. Level 0 overflows on modern nested Linux trees. */
-    g_ptr_array_add(argv, g_strdup("a1"));
-    g_ptr_array_add(argv, g_strdup(archive_path));
+    jlha=g_find_program_in_path("dopen-lha-helper");
+    if(!jlha) {alert(ctx,"LHA creator missing","Directory Open's LHA helper is missing.");return;}
+    argv=g_ptr_array_new_with_free_func(g_free);
+    g_ptr_array_add(argv,g_strdup(jlha));
+    g_ptr_array_add(argv,g_strdup("create"));
+    g_ptr_array_add(argv,g_strdup(archive_path));
+    g_ptr_array_add(argv,g_strdup("compress"));
     append_archive_members(argv, selected);
     g_ptr_array_add(argv, NULL);
 
@@ -6113,7 +6117,6 @@ do_archive_make_lha(DOpenOperationContext *ctx)
                   (char **)argv->pdata,
                   "LHA creation failed",
                   NULL)) {
-        g_remove(archive_path);
         return;
     }
 
@@ -6957,6 +6960,118 @@ do_refresh(DOpenOperationContext *ctx)
     status(ctx, "Listers refreshed.");
 }
 
+static void clipboard_copy(DOpenOperationContext *ctx)
+{
+    g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(ctx->active);
+    if(!files || !files->len)return;
+    if(dopen_lister_is_archive_view(ctx->active)) {
+        status(ctx,"Copy archive contents directly to the other lister.");return;
+    }
+    GdkFileList *list=gdk_file_list_new_from_array((GFile **)files->pdata,files->len);
+    GdkClipboard *clipboard=gtk_widget_get_clipboard(GTK_WIDGET(ctx->window));
+    GValue value=G_VALUE_INIT;
+    g_value_init(&value,GDK_TYPE_FILE_LIST);
+    g_value_take_boxed(&value,list);
+    gdk_clipboard_set_value(clipboard,&value);
+    g_value_unset(&value);
+    status(ctx,"Files copied to clipboard.");
+}
+
+typedef struct {DOpenOperationContext *ctx; DOpenLister *lister; GFile *directory; GtkWindow *window;} PasteData;
+static void clipboard_paste_done(GObject *object,GAsyncResult *result,gpointer opaque)
+{
+    PasteData *data=opaque;
+    DOpenOperationContext *ctx=data->ctx;
+    g_autoptr(GError) error=NULL;
+    const GValue *value=gdk_clipboard_read_value_finish(GDK_CLIPBOARD(object),result,&error);
+    g_autoptr(GFile) current=dopen_lister_get_current_dir(data->lister);
+    if(!value || !current || !g_file_equal(current,data->directory) || dopen_lister_is_read_only(data->lister)) {
+        status(ctx,error?"Clipboard does not contain available files.":"Paste cancelled: destination changed or is read-only.");
+    } else {
+        GdkFileList *list=g_value_get_boxed(value);
+        ConflictState conflicts={0};
+        UndoEntry *undo=undo_entry_new("Paste");
+        guint done=0;
+        for(GSList *p=gdk_file_list_get_files(list);p;p=p->next) {
+            TransferResult outcome=transfer_one(ctx,G_FILE(p->data),current,FALSE,FALSE,
+                                                   "Paste conflict",&conflicts,undo,&error);
+            if(outcome==TRANSFER_DONE)done++;
+            else if(outcome!=TRANSFER_SKIPPED)break;
+        }
+        remember_undo_entry(ctx,undo);
+        dopen_lister_refresh(ctx->source);
+        dopen_lister_refresh(ctx->destination);
+        if(error)alert(ctx,"Paste stopped",error->message);
+        else {g_autofree char *message=g_strdup_printf("Pasted %u item(s).",done);status(ctx,message);}
+    }
+    g_object_unref(data->directory);
+    g_object_unref(data->window);
+    g_free(data);
+}
+
+static void clipboard_paste(DOpenOperationContext *ctx)
+{
+    if(!ensure_active_writable(ctx,"Paste"))return;
+    GFile *directory=dopen_lister_get_current_dir(ctx->active);
+    if(!directory)return;
+    PasteData *data=g_new0(PasteData,1);
+    data->ctx=ctx;data->lister=ctx->active;data->directory=directory;
+    data->window=g_object_ref(ctx->window);
+    gdk_clipboard_read_value_async(gtk_widget_get_clipboard(GTK_WIDGET(ctx->window)),
+                                    GDK_TYPE_FILE_LIST,G_PRIORITY_DEFAULT,NULL,
+                                    clipboard_paste_done,data);
+}
+
+typedef struct { DOpenOperationContext *ctx; GFile *archive; } AddLhaData;
+static void add_lha_response(GtkNativeDialog *dialog,int response,gpointer opaque)
+{
+    AddLhaData *data=opaque;
+    DOpenOperationContext *ctx=data->ctx;
+    if(response==GTK_RESPONSE_ACCEPT) {
+        g_autoptr(GError) error=NULL;
+        g_autofree char *path=g_file_get_path(data->archive);
+        g_autofree char *helper=g_find_program_in_path("dopen-lha-helper");
+        g_autoptr(GListModel) files=gtk_file_chooser_get_files(GTK_FILE_CHOOSER(dialog));
+        g_autoptr(GPtrArray) argv=g_ptr_array_new_with_free_func(g_free);
+        gboolean valid=path && helper && operation_check_file(data->archive,&error);
+        g_ptr_array_add(argv,g_strdup(helper));
+        g_ptr_array_add(argv,g_strdup("add"));
+        g_ptr_array_add(argv,g_strdup(path));
+        g_ptr_array_add(argv,g_strdup("compress"));
+        for(guint i=0;valid && i<g_list_model_get_n_items(files);i++) {
+            g_autoptr(GFile) file=g_list_model_get_item(files,i);
+            char *member=g_file_get_path(file);
+            if(!member || !operation_check_file(file,&error)){g_free(member);valid=FALSE;break;}
+            g_ptr_array_add(argv,member);
+        }
+        g_ptr_array_add(argv,NULL);
+        if(valid && g_list_model_get_n_items(files) && run_sync(ctx,NULL,(char **)argv->pdata,"Could not add to LHA",NULL)) {
+            dopen_lister_refresh(ctx->source);dopen_lister_refresh(ctx->destination);
+            status(ctx,"Archive updated and verified.");
+        } else if(!valid) alert(ctx,"Could not add to LHA",error?error->message:"Local files and the LHA helper are required.");
+    }
+    gtk_native_dialog_destroy(dialog);
+    g_object_unref(dialog);
+    g_object_unref(data->archive);g_free(data);
+}
+
+static void add_lha(DOpenOperationContext *ctx)
+{
+    g_autoptr(GPtrArray) selected=dopen_lister_get_selected_files(ctx->active);
+    if(!ensure_active_writable(ctx,"Add to LHA") || !selected || selected->len!=1 ||
+       !dopen_is_lha_file(g_ptr_array_index(selected,0)))return;
+    GtkFileChooserNative *chooser=gtk_file_chooser_native_new("Add files to LHA archive",ctx->window,
+        GTK_FILE_CHOOSER_ACTION_OPEN,"Add files","Cancel");
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(chooser),TRUE);
+    g_autoptr(GFile) other=dopen_lister_get_current_dir(other_lister(ctx));
+    if(other)gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(chooser),other,NULL);
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(chooser),TRUE);
+    AddLhaData *data=g_new0(AddLhaData,1);
+    data->ctx=ctx;data->archive=g_object_ref(g_ptr_array_index(selected,0));
+    g_signal_connect(chooser,"response",G_CALLBACK(add_lha_response),data);
+    gtk_native_dialog_show(GTK_NATIVE_DIALOG(chooser));
+}
+
 void
 dopen_operation_run(const char *command, DOpenOperationContext *ctx)
 {
@@ -7000,6 +7115,28 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         show_text_dialog(ctx, "New directory", "drawer");
     else if (g_str_equal(command, "newfile"))
         show_text_dialog(ctx, "New empty file", "file");
+    else if (g_str_equal(command,"newtext"))
+        show_text_dialog(ctx,"New text document","text");
+    else if (g_str_equal(command,"newdocx"))
+        show_text_dialog(ctx,"New Word document","docx");
+    else if (g_str_equal(command,"newodt"))
+        show_text_dialog(ctx,"New OpenDocument text","odt");
+    else if (g_str_equal(command,"newarchive"))
+        show_text_dialog(ctx,"New empty archive (.lha, .zip, .tar.gz)","newarchive");
+    else if (g_str_equal(command,"clipboardcopy"))
+        clipboard_copy(ctx);
+    else if (g_str_equal(command,"clipboardpaste"))
+        clipboard_paste(ctx);
+    else if (g_str_equal(command,"createarchive"))
+        show_create_archive_dialog(ctx);
+    else if (g_str_equal(command,"addlha"))
+        add_lha(ctx);
+    else if (g_str_equal(command,"contextextracthere") || g_str_equal(command,"contextextract") || g_str_equal(command,"extractdrawer")) {
+        g_autoptr(GPtrArray) selected=dopen_lister_get_selected_files(ctx->active);
+        if(selected && selected->len)show_extract_dialog(ctx,selected,
+            g_str_equal(command,"contextextract")?ARCHIVE_DESTINATION_OPPOSITE:ARCHIVE_DESTINATION_CURRENT,
+            g_str_equal(command,"extractdrawer"));
+    }
     else if (g_str_equal(command, "open"))
         launch_default(ctx);
     else if (g_str_equal(command, "openwith"))

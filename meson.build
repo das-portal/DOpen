@@ -50,6 +50,7 @@ executable(
 
 install_data(
   'tools/dopen-icon-helper',
+  'tools/dopen-lha-helper',
   install_dir: get_option('bindir'),
   install_mode: 'rwxr-xr-x',
 )

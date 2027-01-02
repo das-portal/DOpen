@@ -6,6 +6,7 @@
 G_BEGIN_DECLS
 
 typedef struct _DOpenLister DOpenLister;
+typedef void (*DOpenListerContextFunc)(DOpenLister *lister, const char *command, gpointer user_data);
 typedef void (*DOpenListerActiveFunc)(DOpenLister *lister, gpointer user_data);
 typedef gboolean (*DOpenListerFileActivateFunc)(DOpenLister *lister,
                                                 GFile *file,
@@ -26,6 +27,7 @@ DOpenLister *dopen_lister_new(const char *title,
                           DOpenListerActiveFunc active_func,
                           gpointer user_data);
 GtkWidget *dopen_lister_get_widget(DOpenLister *lister);
+void dopen_lister_set_context_func(DOpenLister *lister, DOpenListerContextFunc func, gpointer user_data);
 void dopen_lister_set_file_activate_func(DOpenLister *lister,
                                        DOpenListerFileActivateFunc activate_func,
                                        gpointer user_data);

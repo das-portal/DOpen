@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=2.0.0~dev10+ubuntu24.04
+version=2.0.0~dev11+ubuntu24.04
 . /etc/os-release
 if [[ "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}" != noble || "$(dpkg --print-architecture)" != amd64 ]]; then
   echo 'The 2.0 development package must be built on Ubuntu 24.04 amd64 (elementary OS 8 base).' >&2
@@ -74,7 +74,7 @@ Version: $version
 Section: utils
 Priority: optional
 Architecture: $architecture
-Depends: $deps, fuse3, python3, python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, zstd
+Depends: $deps, fuse3, python3, python3-gi, python3-gi-cairo, gir1.2-gtk-4.0, zstd, lhasa, jlha-utils
 Maintainer: Directory Open Project
 Description: Directory Open integrated Amiga file and disk manager
  Fast GTK4 dual-pane file manager with archive, cloud, Amiga metadata and

@@ -69,6 +69,11 @@ struct _DOpenLister {
     GFile *archive_root;
     char *archive_temp_path;
 
+    DOpenListerContextFunc context_func;
+    gpointer context_data;
+    GtkWidget *context_popover;
+    GFile *context_directory;
+    GPtrArray *context_files;
     DOpenListerActiveFunc active_func;
     gpointer active_data;
     DOpenListerFileActivateFunc file_activate_func;
@@ -786,18 +791,139 @@ on_lister_pressed(GtkGestureClick *gesture,
 }
 
 
-static void
-on_list_secondary_pressed(GtkGestureClick *gesture,
-                          int n_press,
-                          double x,
-                          double y,
-                          gpointer user_data)
+static void context_closed(GtkPopover *popover, gpointer opaque)
 {
-    DOpenLister *self = user_data;
-    (void)n_press; (void)x; (void)y;
-    mark_active(user_data);
+    DOpenLister *self=opaque;
+    if(self->context_popover==GTK_WIDGET(popover)) {
+        self->context_popover=NULL;
+        g_clear_object(&self->context_directory);
+        g_clear_pointer(&self->context_files,g_ptr_array_unref);
+        gtk_widget_unparent(GTK_WIDGET(popover));
+    }
+}
+
+static void close_context(DOpenLister *self)
+{
+    if(self->context_popover) gtk_popover_popdown(GTK_POPOVER(self->context_popover));
+}
+
+static void context_clicked(GtkButton *button,gpointer opaque)
+{
+    DOpenLister *self=opaque;
+    const char *command=g_object_get_data(G_OBJECT(button),"dopen-command");
+    g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(self);
+    gboolean valid=self->context_directory && self->current_dir &&
+        g_file_equal(self->context_directory,self->current_dir);
+    if(self->context_files) {
+        valid=valid && files->len==self->context_files->len;
+        for(guint i=0; valid && i<files->len;i++) {
+            gboolean found=FALSE;
+            for(guint j=0;j<self->context_files->len;j++)
+                if(g_file_equal(g_ptr_array_index(files,i),g_ptr_array_index(self->context_files,j)))found=TRUE;
+            valid=found;
+        }
+    }
+    close_context(self);
+    if(!valid) {
+        dopen_lister_set_status(self,"The lister changed. Open the context menu again.");
+        return;
+    }
+    mark_active(self);
+    if(g_str_equal(command,"contextopen") && files->len==1) {
+        for(GtkWidget *row=gtk_widget_get_first_child(self->list_box);row;row=gtk_widget_get_next_sibling(row)) {
+            GFile *file=g_object_get_data(G_OBJECT(row),"ami-file");
+            if(file && g_file_equal(file,g_ptr_array_index(files,0))) {
+                on_row_activated(GTK_LIST_BOX(self->list_box),GTK_LIST_BOX_ROW(row),self);
+                return;
+            }
+        }
+        return;
+    }
+    if(self->context_func)self->context_func(self,command,self->context_data);
+}
+
+static void context_action(DOpenLister *self,GtkWidget *box,const char *label,const char *command,gboolean enabled)
+{
+    GtkWidget *button=gtk_button_new_with_label(label);
+    gtk_widget_add_css_class(button,"flat");
+    gtk_widget_set_halign(button,GTK_ALIGN_FILL);
+    gtk_widget_set_sensitive(button,enabled);
+    g_object_set_data(G_OBJECT(button),"dopen-command",(gpointer)command);
+    g_signal_connect(button,"clicked",G_CALLBACK(context_clicked),self);
+    gtk_box_append(GTK_BOX(box),button);
+}
+
+static void
+show_context_menu(DOpenLister *self, GtkListBoxRow *row,double x,double y)
+{
+    close_context(self);
+    if(self->context_popover || !self->context_func || !self->current_dir)return;
+    if(row && !gtk_list_box_row_is_selected(row)) {
+        gtk_list_box_unselect_all(GTK_LIST_BOX(self->list_box));
+        gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),row);
+    }
+    self->context_directory=g_object_ref(self->current_dir);
+    if(row) self->context_files=dopen_lister_get_selected_files(self);
+    GtkWidget *popover=gtk_popover_new(),*box=gtk_box_new(GTK_ORIENTATION_VERTICAL,1);
+    self->context_popover=popover;
+    gtk_widget_set_parent(popover,self->scroller);
+    gtk_popover_set_autohide(GTK_POPOVER(popover),TRUE);
+    gtk_popover_set_has_arrow(GTK_POPOVER(popover),FALSE);
+    gtk_popover_set_child(GTK_POPOVER(popover),box);
+    graphene_point_t from=GRAPHENE_POINT_INIT(x,y),to;
+    if(!gtk_widget_compute_point(self->list_box,self->scroller,&from,&to))to=from;
+    GdkRectangle rect={(int)to.x,(int)to.y,1,1};
+    gtk_popover_set_pointing_to(GTK_POPOVER(popover),&rect);
+    gboolean writable=!dopen_lister_is_read_only(self);
+    if(row) {
+        gboolean one=self->context_files->len==1,archive=one &&
+            dopen_is_archive_file(g_ptr_array_index(self->context_files,0));
+        gboolean lha=archive && dopen_is_lha_file(g_ptr_array_index(self->context_files,0));
+        gboolean drawer=one && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row),"ami-is-directory"));
+        context_action(self,box,archive?"Browse archive":"Open","contextopen",one);
+        context_action(self,box,"Open with…","openwith",one && !drawer);
+        if(archive) {
+            context_action(self,box,"Extract here…","contextextracthere",writable);
+            context_action(self,box,"Extract to opposite lister…","contextextract",TRUE);
+            context_action(self,box,"Extract to new drawer…","extractdrawer",writable);
+            context_action(self,box,"Test archive","testarc",TRUE);
+            context_action(self,box,"Archive information","listarc",TRUE);
+            if(lha) context_action(self,box,"Add files to archive…","addlha",writable);
+            gtk_box_append(GTK_BOX(box),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+        }
+        context_action(self,box,"Copy to destination","copy",TRUE);
+        context_action(self,box,"Move to destination","move",writable);
+        context_action(self,box,"Copy to clipboard","clipboardcopy",!dopen_lister_is_archive_view(self));
+        context_action(self,box,"Rename…","rename",writable);
+        context_action(self,box,"Trash","delete",writable);
+        context_action(self,box,"Create archive…","createarchive",writable);
+        context_action(self,box,"Properties","info",TRUE);
+    } else {
+        context_action(self,box,"New drawer…","mkdir",writable);
+        context_action(self,box,"New file…","newfile",writable);
+        context_action(self,box,"New text document…","newtext",writable);
+        context_action(self,box,"New Word document…","newdocx",writable);
+        context_action(self,box,"New OpenDocument text…","newodt",writable);
+        context_action(self,box,"New archive…","newarchive",writable);
+        gtk_box_append(GTK_BOX(box),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+        context_action(self,box,"Paste files","clipboardpaste",writable);
+        context_action(self,box,"Open terminal here","terminal",!dopen_lister_is_archive_view(self));
+        context_action(self,box,"Refresh","refresh",TRUE);
+    }
+    g_signal_connect(popover,"closed",G_CALLBACK(context_closed),self);
+    gtk_popover_popup(GTK_POPOVER(popover));
+}
+
+static void
+on_list_secondary_pressed(GtkGestureClick *gesture,int n_press,double x,double y,gpointer user_data)
+{
+    DOpenLister *self=user_data;
+    (void)n_press;
+    mark_active(self);
     gtk_widget_grab_focus(self->list_box);
-    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    gtk_gesture_set_state(GTK_GESTURE(gesture),GTK_EVENT_SEQUENCE_CLAIMED);
+    GtkListBoxRow *row=gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box),(int)y);
+    show_context_menu(self,row,x,y);
 }
 
 /* Pick the actual widget under the pointer, not an estimated row offset.
@@ -1397,6 +1523,7 @@ dopen_lister_load(DOpenLister *self)
             scroll = state->scroll;
         }
     }
+    if(!same)close_context(self);
     g_set_object(&self->listed_dir, self->current_dir);
     clear_rows(GTK_LIST_BOX(self->list_box));
 
@@ -1648,6 +1775,8 @@ dopen_lister_free(gpointer data)
     if (self->monitor != NULL)
         g_file_monitor_cancel(self->monitor);
     g_clear_object(&self->monitor);
+    g_clear_object(&self->context_directory);
+    g_clear_pointer(&self->context_files,g_ptr_array_unref);
     g_clear_object(&self->current_dir);
     g_clear_pointer(&self->back_history, g_ptr_array_unref);
     g_clear_pointer(&self->forward_history, g_ptr_array_unref);
@@ -1815,6 +1944,7 @@ dopen_lister_new(const char *title,
 
     self->list_box = gtk_list_box_new();
     gtk_widget_set_focusable(self->list_box,TRUE);
+    gtk_widget_set_vexpand(self->list_box,TRUE);
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(self->list_box),
                                     GTK_SELECTION_MULTIPLE);
     gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(self->list_box), FALSE);
@@ -1904,6 +2034,13 @@ dopen_lister_get_widget(DOpenLister *lister)
 {
     g_return_val_if_fail(lister != NULL, NULL);
     return lister->root;
+}
+
+void
+dopen_lister_set_context_func(DOpenLister *lister,DOpenListerContextFunc func,gpointer data)
+{
+    lister->context_func=func;
+    lister->context_data=data;
 }
 
 void

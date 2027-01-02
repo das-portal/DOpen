@@ -544,6 +544,14 @@ on_lister_file_activated(DOpenLister *lister,
 }
 
 static void
+on_lister_context(DOpenLister *lister,const char *command,gpointer user_data)
+{
+    AppState *state=user_data;
+    on_lister_active(lister,state);
+    dopen_operation_run(command,&state->operations);
+}
+
+static void
 on_image_actions(DOpenLister *active, gpointer user_data)
 {
     dopen_pfs3_show_image_actions(user_data, active);
@@ -1103,6 +1111,8 @@ on_activate(GtkApplication *application, gpointer user_data)
                                          drives);
     state->operations.image_actions_func = on_image_actions;
     state->operations.image_actions_data = state->pfs3;
+    dopen_lister_set_context_func(state->left,on_lister_context,state);
+    dopen_lister_set_context_func(state->right,on_lister_context,state);
     dopen_lister_set_file_activate_func(state->left,
                                       on_lister_file_activated,
                                       state);

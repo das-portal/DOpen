@@ -397,57 +397,17 @@ spawn_capture(char **argv, char **output, GError **error)
 }
 
 gboolean
-dopen_extract_lha_to(GFile *archive,
-                    const char *destination,
-                    char **output,
-                    GError **error)
+dopen_extract_lha_to(GFile *archive,const char *destination,char **output,GError **error)
 {
-    g_autofree char *path = NULL;
-    g_autofree char *lha = NULL;
-    g_autofree char *seven_zip = NULL;
-    g_autofree char *bsdtar = NULL;
-
-    g_return_val_if_fail(G_IS_FILE(archive), FALSE);
-    g_return_val_if_fail(destination != NULL, FALSE);
-
-    path = g_file_get_path(archive);
-    if (path == NULL) {
-        g_set_error_literal(error,
-                            G_IO_ERROR,
-                            G_IO_ERROR_NOT_SUPPORTED,
-                            "LHA browsing requires a local archive file.");
+    g_autofree char *path=g_file_get_path(archive);
+    g_autofree char *helper=g_find_program_in_path("dopen-lha-helper");
+    if(!path || !helper) {
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_NOT_SUPPORTED,
+            "Directory Open's LHA helper is required for local archive extraction.");
         return FALSE;
     }
-
-    lha = g_find_program_in_path("lha");
-    if (lha == NULL)
-        lha = g_find_program_in_path("jlha");
-    if (lha != NULL) {
-        g_autofree char *command = g_strdup_printf("xq2fw=%s", destination);
-        char *argv[] = { lha, command, path, NULL };
-        return spawn_capture(argv, output, error);
-    }
-
-    seven_zip = g_find_program_in_path("7zz");
-    if (seven_zip == NULL)
-        seven_zip = g_find_program_in_path("7z");
-    if (seven_zip != NULL) {
-        g_autofree char *option = g_strdup_printf("-o%s", destination);
-        char *argv[] = { seven_zip, "x", "-y", option, path, NULL };
-        return spawn_capture(argv, output, error);
-    }
-
-    bsdtar = g_find_program_in_path("bsdtar");
-    if (bsdtar != NULL) {
-        char *argv[] = { bsdtar, "-xf", path, "-C", (char *)destination, NULL };
-        return spawn_capture(argv, output, error);
-    }
-
-    g_set_error_literal(error,
-                        G_IO_ERROR,
-                        G_IO_ERROR_NOT_FOUND,
-                        "Install lhasa, 7zip or libarchive-tools to browse LHA archives.");
-    return FALSE;
+    char *argv[]={helper,"extract",path,(char *)destination,NULL};
+    return spawn_capture(argv,output,error);
 }
 
 

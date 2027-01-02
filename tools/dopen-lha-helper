@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Dedicated, checked LHA reader/writer for Directory Open.
+LHA header levels 0–3, native Amiga comment/attributes, lhasa compression codec.
+No archive-supplied path is ever passed to an external extractor.
+"""
+import datetime as dt
+import errno
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+import tarfile
+import zipfile
+
+UTC = dt.timezone.utc
+U16 = lambda b, i: struct.unpack_from("<H", b, i)[0]
+U32 = lambda b, i: struct.unpack_from("<I", b, i)[0]
+P16 = lambda x: struct.pack("<H", x)
+P32 = lambda x: struct.pack("<I", x)
+TABLE = []
+for n in range(256):
+    for _ in range(8):
+        n = (n >> 1) ^ (0xA001 if n & 1 else 0)
+    TABLE.append(n)
+
+def crc16(data, crc=0):
+    for x in data:
+        crc = (crc >> 8) ^ TABLE[(crc ^ x) & 255]
+    return crc
+
+def read_exact(f, n):
+    b = f.read(n)
+    if len(b) != n:
+        raise ValueError("Truncated LHA archive")
+    return b
+
+def decode(b):
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        return b.decode("latin-1")
+
+def safe_name(raw):
+    name = decode(raw.replace(b"\\", b"/")).rstrip("/")
+    parts = name.split("/")
+    while parts and parts[0] == ".":
+        parts.pop(0)
+    if not parts or any(not p or p in (".", "..") or ":" in p or
+                        any(ord(c) < 32 or ord(c) == 127 for c in p) for p in parts):
+        raise ValueError(f"Unsafe LHA member name: {name!r}")
+    # Amiga volumes are case-insensitive; reject ambiguities before extraction.
+    return "/".join(parts)
+
+def dos_time(n):
+    try:
+        return int(dt.datetime(1980+(n>>25), (n>>21)&15, (n>>16)&31,
+                               (n>>11)&31, (n>>5)&63, (n&31)*2,
+                               tzinfo=UTC).timestamp())
+    except ValueError:
+        return None
+
+@dataclass
+class Entry:
+    name: str
+    method: bytes
+    size: int
+    packed: int
+    crc: int
+    timestamp: int | None
+    protection: int | None
+    comment: str
+    start: int
+    data: int
+    end: int
+    mode: int | None = None
+
+    @property
+    def directory(self):
+        return self.method == b"-lhd-"
+
+def parse(path):
+    entries = []
+    names = {}
+    with open(path, "rb") as f:
+        length = os.fstat(f.fileno()).st_size
+        while f.tell() < length:
+            start = f.tell()
+            first = read_exact(f, 1)
+            if first == b"\0":
+                if any(f.read()):
+                    raise ValueError("Unexpected data after LHA terminator")
+                break
+            b = first + read_exact(f, 20)
+            method = b[2:7]
+            if not (method.startswith(b"-l") and method.endswith(b"-")):
+                raise ValueError("Not a supported LHA archive")
+            level = b[20]
+            packed, size, stamp = struct.unpack_from("<III", b, 7)
+            attr = b[19]
+            exts = {}
+            mode = None
+            # Collect extended headers including their chained length words.
+            if level in (0, 1):
+                base_len = b[0] + 2
+                if base_len < 24:
+                    raise ValueError("Invalid LHA base header")
+                b += read_exact(f, base_len-len(b))
+                if sum(b[2:]) & 255 != b[1]:
+                    raise ValueError("LHA base header checksum mismatch")
+                nl = b[21]
+                if 24+nl > len(b):
+                    raise ValueError("Invalid LHA filename length")
+                raw = b[22:22+nl]
+                crc = U16(b, 22+nl)
+                osid = b[24+nl:25+nl]
+                if level == 0 and osid == b"U" and len(b) >= 36+nl:
+                    stamp = U32(b, 26+nl)
+                    mode = U16(b, len(b)-6)
+                else:
+                    stamp = dos_time(stamp)
+                if level == 1:
+                    if len(b)<27+nl:
+                        raise ValueError("Short level-1 header")
+                    n=U16(b,len(b)-2)
+                    while n:
+                        if n<3 or packed<n or len(b)+n>1024*1024:
+                            raise ValueError("Invalid LHA extended header")
+                        offset=len(b)
+                        block=read_exact(f,n)
+                        b+=block
+                        exts[block[0]]=(block[1:-2],offset+1)
+                        packed-=n
+                        n=U16(block,n-2)
+            elif level in (2, 3):
+                if level == 2:
+                    total=U16(b,0)
+                    pos=24
+                    width=2
+                else:
+                    b+=read_exact(f,7)
+                    if U16(b,0)!=4:
+                        raise ValueError("Invalid level-3 header")
+                    total=U32(b,24)
+                    pos=28
+                    width=4
+                if total < pos+width or total > 1024*1024:
+                    raise ValueError("Invalid LHA header size")
+                b+=read_exact(f,total-len(b))
+                crc=U16(b,21)
+                osid=b[23:24]
+                raw=b""
+                while True:
+                    n=U16(b,pos) if width==2 else U32(b,pos)
+                    if not n:
+                        break
+                    if n<width+1 or pos+width+n>len(b):
+                        raise ValueError("Invalid extended header length")
+                    offset=pos+width
+                    exts[b[offset]]=(b[offset+1:pos+n],offset+1)
+                    pos+=n
+            else:
+                raise ValueError(f"Unsupported LHA header level {level}")
+            if 0 in exts:
+                value, off=exts[0]
+                if len(value)<2 or crc16(b[:off]+b"\0\0"+b[off+2:])!=U16(value,0):
+                    raise ValueError("LHA extended header CRC mismatch")
+            if 0x42 in exts:
+                raise ValueError("LHA 64-bit extended member sizes are not supported")
+            raw=exts.get(1,(raw,0))[0]
+            raw, _, inline_comment=raw.partition(b"\0")
+            folder=exts.get(2,(b"",0))[0].replace(b"\xff",b"/").rstrip(b"/\\")
+            if folder:
+                raw=folder+(b"/"+raw if raw else b"")
+            name=safe_name(raw)
+            # Level 0 Amiga archives often omit OS ID. A nonstandard attribute
+            # by itself is ambiguous, so only interpret it when an Amiga
+            # marker or the Amiga NUL-separated comment is present.
+            amiga=(osid==b"A" or (level==0 and bool(inline_comment)))
+            if amiga and 0x40 in exts and len(exts[0x40][0])>=2:
+                attr=U16(exts[0x40][0],0)&255
+            protection=attr if amiga else None
+            comment=decode(exts.get(0x3f,(inline_comment,0))[0].rstrip(b"\0")) if amiga else ""
+            if 0x54 in exts and len(exts[0x54][0])>=4:
+                stamp=U32(exts[0x54][0],0)
+            if 0x50 in exts and len(exts[0x50][0])>=2:
+                mode=U16(exts[0x50][0],0)
+            if mode is not None and stat.S_IFMT(mode) not in (0,stat.S_IFREG,stat.S_IFDIR):
+                raise ValueError("Links and special LHA entries are not supported")
+            if "|" in name and method==b"-lhd-":
+                raise ValueError("Possible LHA symbolic-link entry")
+            if method==b"-lhd-" and (packed or size):
+                raise ValueError("Invalid LHA directory entry")
+            # Some old Amiga LHAs encode empty directories as lh0 with a trailing slash.
+            if amiga and method==b"-lh0-" and not size and not packed and raw.endswith((b"/",b"\\",b"\xff")):
+                method=b"-lhd-"
+            key=name.casefold()
+            if key in names:
+                raise ValueError(f"Duplicate or case-colliding LHA name: {name}")
+            entries.append(Entry(name,method,size,packed,crc,stamp,protection,comment,start,f.tell(),f.tell()+packed,mode))
+            names[key]=entries[-1]
+            if f.tell()+packed>length:
+                raise ValueError("Truncated LHA member data")
+            f.seek(packed,1)
+        if not entries and length != 1:
+            raise ValueError("Invalid or missing LHA archive header")
+    ancestors={}
+    for item in entries:
+        for parent in [PurePosixPath(item.name),*PurePosixPath(item.name).parents]:
+            old=ancestors.setdefault(str(parent).casefold(),str(parent))
+            if old!=str(parent):
+                raise ValueError(f"Case-colliding archive path: {item.name}")
+        for parent in PurePosixPath(item.name).parents:
+            key=str(parent).casefold()
+            if key in names and not names[key].directory:
+                raise ValueError(f"LHA file/drawer conflict: {item.name}")
+    return entries
+
+def ext(kind,data):
+    return P16(3+len(data))+bytes([kind])+data
+
+def amiga_encode(value):
+    try:
+        return value.encode("latin-1")
+    except UnicodeEncodeError:
+        return value.encode("utf-8")
+
+def header(item, name=None, amiga=True):
+    name=item.name if name is None else name
+    parent, _, base=name.rpartition("/")
+    # Level 2 supports long paths and exact UTC timestamps.
+    raw=amiga_encode(base)
+    if item.directory:
+        parent=name
+        raw=b""
+    attrs=item.protection if item.protection is not None else 0
+    b=bytearray(b"\0\0"+item.method+P32(item.packed)+P32(item.size)+
+                P32(max(0,min(0xffffffff,item.timestamp or 0)))+
+                bytes([attrs if amiga else 0x20,2])+P16(item.crc)+ (b"A" if amiga else b"M"))
+    if raw:
+        b+=ext(1,raw)
+    if parent:
+        b+=ext(2,amiga_encode(parent).replace(b"/",b"\xff")+b"\xff")
+    if amiga:
+        b+=ext(0x40,P16(attrs))
+        if item.comment:
+            b+=ext(0x3f,amiga_encode(item.comment))
+    b+=P16(5)+b"\0"
+    off=len(b)
+    b+=b"\0\0\0\0"
+    if len(b)%256==0:
+        b+=b"\0"
+    b[:2]=P16(len(b))
+    b[off:off+2]=P16(crc16(b))
+    return b
+
+def copy_bytes(src,out,offset,n):
+    src.seek(offset)
+    while n:
+        b=read_exact(src,min(n,1024*1024))
+        out.write(b)
+        n-=len(b)
+
+def check_payload(path,item):
+    if path.stat().st_size!=item.size:
+        raise ValueError(f"Incorrect extracted size: {item.name}")
+    check=0
+    with path.open("rb") as f:
+        while b:=f.read(1024*1024):
+            check=crc16(b,check)
+    if check!=item.crc:
+        raise ValueError(f"LHA CRC mismatch: {item.name}")
+
+def unpack(path, entries, output=None):
+    # The codec sees only numeric, flat, synthetic names; no links, comments
+    # or paths supplied by an archive can affect its extraction destination.
+    with tempfile.TemporaryDirectory(prefix="dopen-lha-") as tmp:
+        work=Path(tmp)
+        streams=work/"streams"
+        streams.mkdir()
+        compressed=[(i,e) for i,e in enumerate(entries) if not e.directory and e.method not in (b"-lh0-",b"-lz4-")]
+        with open(path,"rb") as src:
+            if compressed:
+                tool=shutil.which("lha")
+                if not tool:
+                    raise ValueError("Install lhasa to decode compressed LHA archives")
+                clean=work/"streams.lha"
+                with clean.open("wb") as out:
+                    for i,e in compressed:
+                        out.write(header(e, f"member{i:08d}", False))
+                        copy_bytes(src,out,e.data,e.packed)
+                    out.write(b"\0")
+                subprocess.run([tool,"xqf",str(clean)],cwd=streams,check=True,
+                               stdout=subprocess.DEVNULL)
+            for i,e in enumerate(entries):
+                if e.directory:
+                    continue
+                stream=streams/f"member{i:08d}"
+                if e.method in (b"-lh0-",b"-lz4-"):
+                    with stream.open("xb") as out:
+                        copy_bytes(src,out,e.data,e.packed)
+                if not stream.is_file() or stream.is_symlink():
+                    raise ValueError(f"Could not decode {e.name}")
+                check_payload(stream,e)
+            if output is None:
+                return
+            dest=Path(output)
+            if not dest.is_dir() or dest.is_symlink() or any(dest.iterdir()):
+                raise ValueError("LHA extraction requires a new, empty staging drawer")
+            for i,e in enumerate(entries):
+                target=dest/e.name
+                if e.directory:
+                    target.mkdir(parents=True,exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    with target.open("xb") as out,(streams/f"member{i:08d}").open("rb") as inp:
+                        shutil.copyfileobj(inp,out)
+            for e in sorted(entries,key=lambda item:item.name.count("/"),reverse=True):
+                target=dest/e.name
+                if e.timestamp is not None:
+                    os.utime(target,(e.timestamp,e.timestamp))
+                if e.protection is not None:
+                    try:
+                        native=len(os.getxattr(target,"user.amiga.protection"))==1
+                    except OSError:
+                        native=False
+                    if native:
+                        if e.comment:
+                            os.setxattr(target,"user.amiga.comment",e.comment.encode("utf-8"))
+                        os.setxattr(target,"user.amiga.protection",bytes([e.protection]))
+                        continue
+                    side=target.with_name(target.name+".uaem")
+                    if not side.exists():
+                        flags="".join(c if bool(e.protection & (1<<(7-i))) == (i<4) else "-" for i,c in enumerate("hsparwed"))
+                        stamp=dt.datetime.fromtimestamp(e.timestamp or 0,UTC).strftime("%Y-%m-%d %H:%M:%S.00")
+                        side.write_text(f"{flags} {stamp} {e.comment}\n",encoding="utf-8")
+                    if not e.directory:
+                        mode=target.stat().st_mode
+                        # Preserve host manageability. Complete flags remain in .uaem.
+                        target.chmod((mode|stat.S_IXUSR) if not e.protection&2 else (mode&~stat.S_IXUSR))
+            # Creating metadata companions can itself modify parent timestamps.
+            for e in sorted((x for x in entries if x.directory),key=lambda x:x.name.count("/"),reverse=True):
+                if e.timestamp is not None:
+                    os.utime(dest/e.name,(e.timestamp,e.timestamp))
+
+
+def source_metadata(path):
+    stamp=int(path.stat().st_mtime)
+    attr=0
+    comment=""
+    try:
+        bits=os.getxattr(path,"user.amiga.protection")
+        if len(bits)==1:
+            attr=bits[0]
+            try:
+                comment=decode(os.getxattr(path,"user.amiga.comment"))
+            except OSError:
+                pass
+            return stamp,attr,comment
+    except OSError:
+        pass
+    side=path.with_name(path.name+".uaem")
+    if side.is_file() and not side.is_symlink():
+        line=side.read_text(encoding="utf-8").rstrip("\r\n")
+        if len(line)>=32 and line[8]==" " and line[31]==" ":
+            for i,c in enumerate("hsparwed"):
+                if (line[i].lower()==c)==(i<4):
+                    attr|=1<<(7-i)
+            try:
+                stamp=int(dt.datetime.fromisoformat(line[9:31]).replace(tzinfo=UTC).timestamp())
+            except ValueError:
+                pass
+            return stamp,attr,line[32:]
+    if path.is_file():
+        mode=path.stat().st_mode
+        attr=(0 if mode&stat.S_IRUSR else 8)|(0 if mode&stat.S_IWUSR else 4)|(0 if mode&stat.S_IXUSR else 2)
+    return stamp,attr,comment
+
+def members(paths):
+    found={}
+    def visit(path,name):
+        name=safe_name(name.encode("utf-8"))
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"Cannot archive link or special item: {path}")
+        if path.name.lower().endswith(".uaem") and path.with_name(path.name[:-5]).exists():
+            return  # native header encodes the metadata instead of a host-only file
+        key=name.casefold()
+        if key in found:
+            if found[key][0]==path and found[key][1]==name:
+                return
+            raise ValueError(f"Conflicting archive member: {name}")
+        found[key]=(path,name)
+        if path.is_dir():
+            for child in sorted(path.iterdir()):
+                visit(child,name+"/"+child.name)
+    for value in paths:
+        path=Path(value).absolute()
+        visit(path,path.name)
+        icon=path.with_name(path.name+".info")
+        if icon.is_file() and not icon.is_symlink():
+            visit(icon,icon.name)
+    return list(found.values())
+
+def create_or_add(path, paths, compress, add=False):
+    path=Path(path).absolute()
+    original=path.stat() if add else None
+    previous=parse(path) if add else []
+    if add:
+        unpack(path,previous)
+    selected=members(paths)
+    if add and not selected:
+        raise ValueError("Select one or more items to add")
+    if any(p==path or (p.is_dir() and path.is_relative_to(p)) for p,_ in selected):
+        raise ValueError("An archive cannot include itself")
+    old_names={e.name.casefold() for e in previous}
+    if old_names.intersection(n.casefold() for _,n in selected):
+        raise ValueError("An item with that name is already in this archive; original unchanged")
+    with tempfile.TemporaryDirectory(prefix="dopen-lha-create-") as tmp:
+        work=Path(tmp)
+        raw=work/"compressed.lha"
+        numbered={}
+        if compress and any(p.is_file() for p,_ in selected):
+            tool=shutil.which("jlha")
+            if not tool:
+                raise ValueError("Install jlha-utils to create compressed LHA archives")
+            # Numeric input names avoid option/wildcard and filename encoding issues.
+            args=[]
+            for i,(p,n) in enumerate(selected):
+                if p.is_file():
+                    name=f"member{i:08d}"
+                    shutil.copyfile(p,work/name)
+                    args.append(name)
+            # Batch to avoid exceeding OS command-line length.
+            for off in range(0,len(args),256):
+                subprocess.run([tool,"a1",str(raw),*args[off:off+256]],cwd=work,check=True,stdout=subprocess.DEVNULL)
+            numbered={e.name:e for e in parse(raw)}
+        fd,temp=tempfile.mkstemp(prefix=".dopen-lha-",dir=path.parent)
+        try:
+            with os.fdopen(fd,"wb") as out:
+                if previous:
+                    with path.open("rb") as src:
+                        copy_bytes(src,out,0,previous[-1].end)
+                for i,(p,n) in enumerate(selected):
+                    stamp,attr,comment=source_metadata(p)
+                    if p.is_dir():
+                        e=Entry(n,b"-lhd-",0,0,0,stamp,attr,comment,0,0,0)
+                        out.write(header(e))
+                    elif compress:
+                        e=numbered[f"member{i:08d}"]
+                        e.name=n;e.timestamp=stamp;e.protection=attr;e.comment=comment
+                        out.write(header(e))
+                        with raw.open("rb") as src:
+                            copy_bytes(src,out,e.data,e.packed)
+                    else:
+                        size=p.stat().st_size
+                        check=0
+                        with p.open("rb") as f:
+                            while b:=f.read(1024*1024):
+                                check=crc16(b,check)
+                        e=Entry(n,b"-lh0-",size,size,check,stamp,attr,comment,0,0,0)
+                        out.write(header(e))
+                        with p.open("rb") as f:
+                            copy_bytes(f,out,0,size)
+                out.write(b"\0")
+                out.flush()
+                os.fsync(out.fileno())
+            # Always check generated archive BEFORE publication.
+            unpack(temp,parse(temp))
+            if add:
+                current=path.stat()
+                if (current.st_ino,current.st_size,current.st_mtime_ns)!=(original.st_ino,original.st_size,original.st_mtime_ns):
+                    raise ValueError("Archive changed while updating; original left intact")
+                os.chmod(temp,stat.S_IMODE(current.st_mode))
+                os.replace(temp,path)
+            else:
+                # Atomic exclusive publication; never overwrite another file.
+                try:
+                    os.link(temp,path)
+                except OSError as exc:
+                    if exc.errno not in (errno.EPERM,errno.EOPNOTSUPP,errno.EXDEV,errno.ENOSYS):
+                        raise
+                    with path.open("xb") as dst:
+                        try:
+                            with open(temp,"rb") as src:
+                                shutil.copyfileobj(src,dst)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        except BaseException:
+                            dst.close()
+                            path.unlink()
+                            raise
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
+def new_file(path, kind):
+    path=Path(path)
+    # Real minimal blank documents; not a renamed zero-byte file.
+    with path.open("xb") as f:
+        try:
+            if kind=="docx":
+                with zipfile.ZipFile(f,"w",zipfile.ZIP_DEFLATED) as z:
+                    z.writestr("[Content_Types].xml",'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+                    z.writestr("_rels/.rels",'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+                    z.writestr("word/document.xml",'<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/><w:sectPr/></w:body></w:document>')
+            elif kind=="odt":
+                with zipfile.ZipFile(f,"w") as z:
+                    z.writestr("mimetype","application/vnd.oasis.opendocument.text")
+                    z.writestr("META-INF/manifest.xml",'<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>')
+                    z.writestr("content.xml",'<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:text><text:p/></office:text></office:body></office:document-content>')
+            elif kind=="archive":
+                lower=path.name.lower()
+                if lower.endswith((".lha",".lzh")):
+                    f.write(b"\0")
+                elif lower.endswith(".zip"):
+                    with zipfile.ZipFile(f,"w"): pass
+                elif lower.endswith(".tar.gz"):
+                    with tarfile.open(fileobj=f,mode="w:gz"): pass
+                else:
+                    raise ValueError("Use .lha, .zip or .tar.gz")
+            else:
+                raise ValueError("Unsupported document type")
+        except BaseException:
+            f.close()
+            path.unlink()
+            raise
+
+def main(argv):
+    action,path,*args=argv
+    if action=="new":
+        new_file(path,args[0])
+    elif action in ("create","add"):
+        create_or_add(path,args[1:],args[0]=="compress",action=="add")
+    else:
+        entries=parse(path)
+        if action=="list":
+            for e in entries:
+                extra=f"   {e.comment}" if e.comment else ""
+                print(f"{e.method.decode()} {e.size:>12}  {e.name}{'/' if e.directory else ''}{extra}")
+            print(f"{len(entries)} member(s)")
+        elif action in ("test","extract"):
+            unpack(path,entries,args[0] if action=="extract" else None)
+            print(f"{len(entries)} member(s) verified")
+        else:
+            raise ValueError("Unknown LHA operation")
+
+if __name__=="__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError,ValueError,KeyError,struct.error,subprocess.CalledProcessError) as exc:
+        print(f"Archive operation failed: {exc}",file=sys.stderr)
+        sys.exit(1)

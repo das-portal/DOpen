@@ -112,7 +112,10 @@ static void expect(const char *dir,const char *rel,const char *payload)
     }else if(g_file_test(path,G_FILE_TEST_EXISTS))g_error("Unexpected file %s",path);
 }
 static void undo(AppState *s){dopen_operation_run("undo",&s->operations);settle();}
-int main(void)
+#ifndef DOPEN_TEST_ENTRY
+#define DOPEN_TEST_ENTRY main
+#endif
+int DOPEN_TEST_ENTRY(void)
 {
     g_autofree char *root=g_dir_make_tmp("dopen-dev8-drag-XXXXXX",NULL);
     g_assert_nonnull(root);
