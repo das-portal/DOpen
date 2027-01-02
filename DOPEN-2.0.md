@@ -76,3 +76,13 @@ unchanged. All workflows must pass elementary qualification before installing
 the dev6 package. The unpatched dev5 remains separate.
 
 Dev7 retains the dev6 qualified backend. See [Dev7 application review](DEV7-APP-REVIEW.md) for the recursive operation filter, named batches, lister input, cloud guard, archive and Trash changes. No PFS backend requalification is part of dev7.
+
+### Dev8 drag-transfer repair
+
+Dev8 uses DOpen's internal pointer gesture for Ctrl copies and Ctrl+Shift moves
+between the two listers, independently of desktop drag-action negotiation.
+A drawer-row release transfers into that drawer; a file row or empty file
+viewport transfers into the current drawer. Other releases and Escape cancel.
+The existing source-operation filter, cloud Copy-only drag safeguard, conflict
+handling and Undo remain in the transfer engine. The qualified backend and both
+integrated tools are unchanged.

@@ -65,10 +65,6 @@ void dopen_lister_set_show_hidden(DOpenLister *lister, gboolean show_hidden);
 gboolean dopen_lister_get_show_hidden(DOpenLister *lister);
 gboolean dopen_lister_is_cloud(DOpenLister *lister);
 
-DOpenLister *dopen_lister_get_drag_origin(void);
-GdkDragAction dopen_lister_drag_motion(DOpenLister *target, double local_y);
-gboolean dopen_lister_drop_text(DOpenLister *target, const char *text, double local_y);
-
 G_END_DECLS
 
 void dopen_lister_set_operation_filter(DOpenLister *lister, const char *pattern);

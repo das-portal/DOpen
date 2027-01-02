@@ -662,11 +662,9 @@ on_lister_drop_files(DOpenLister *target,
         return FALSE;
     }
 
-    /* A GtkDropTarget::drop handler must return before DOpen refreshes either
-     * lister or opens a filename-conflict dialog.  Doing that work inline can
-     * enter a nested GTK event loop while GtkDrop is still active, producing
-     * gtk_drop_begin_event: assertion failed: (self->active == FALSE).
-     * Run the actual transfer on the next main-loop iteration instead. */
+    /* Let the pointer gesture finish before refreshing listers or opening
+     * modal conflict dialogs. The existing transfer layer owns Undo and
+     * every filesystem mutation. */
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
                     perform_pending_drop_transfer,
                     pending,
@@ -859,63 +857,6 @@ state_free(gpointer data)
     dopen_config_free(state->config);
     g_free(state->settings_path);
     g_free(state);
-}
-
-static gboolean
-point_in_widget(GtkWidget *from, GtkWidget *widget, double x, double y, double *local_y)
-{
-    graphene_point_t source = GRAPHENE_POINT_INIT((float)x, (float)y);
-    graphene_point_t local;
-
-    if (!gtk_widget_compute_point(from, widget, &source, &local))
-        return FALSE;
-    if (local.x < 0.0f || local.y < 0.0f ||
-        local.x >= (float)gtk_widget_get_width(widget) ||
-        local.y >= (float)gtk_widget_get_height(widget))
-        return FALSE;
-    if (local_y != NULL)
-        *local_y = local.y;
-    return TRUE;
-}
-
-static DOpenLister *
-lister_at_drop_point(AppState *state, GtkWidget *drop_widget,
-                     double x, double y, double *local_y)
-{
-    if (point_in_widget(drop_widget, dopen_lister_get_widget(state->left),
-                        x, y, local_y))
-        return state->left;
-    if (point_in_widget(drop_widget, dopen_lister_get_widget(state->right),
-                        x, y, local_y))
-        return state->right;
-    return NULL;
-}
-
-static GdkDragAction
-on_listers_drop_motion(GtkDropTarget *target, double x, double y, gpointer user_data)
-{
-    AppState *state = user_data;
-    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target));
-    double local_y = 0.0;
-    DOpenLister *destination = lister_at_drop_point(state, widget, x, y, &local_y);
-
-    return destination != NULL ? dopen_lister_drag_motion(destination, local_y) : 0;
-}
-
-static gboolean
-on_listers_drop(GtkDropTarget *target, const GValue *value,
-                double x, double y, gpointer user_data)
-{
-    AppState *state = user_data;
-    GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target));
-    double local_y = 0.0;
-    DOpenLister *destination;
-
-    if (!G_VALUE_HOLDS_STRING(value))
-        return FALSE;
-    destination = lister_at_drop_point(state, widget, x, y, &local_y);
-    return destination != NULL &&
-           dopen_lister_drop_text(destination, g_value_get_string(value), local_y);
 }
 
 static void
@@ -1183,16 +1124,6 @@ on_activate(GtkApplication *application, gpointer user_data)
                               dopen_lister_get_widget(state->left));
     gtk_paned_set_end_child(GTK_PANED(listers),
                             dopen_lister_get_widget(state->right));
-    {
-        GtkDropTarget *lister_drop = gtk_drop_target_new(
-            G_TYPE_STRING,
-            GDK_ACTION_COPY | GDK_ACTION_MOVE);
-        g_signal_connect(lister_drop, "motion",
-                         G_CALLBACK(on_listers_drop_motion), state);
-        g_signal_connect(lister_drop, "drop",
-                         G_CALLBACK(on_listers_drop), state);
-        gtk_widget_add_controller(listers, GTK_EVENT_CONTROLLER(lister_drop));
-    }
     gtk_paned_set_end_child(GTK_PANED(outer), listers);
 
     GtkWidget *disk_button = gtk_button_new_with_label("Manage selected HDF…");

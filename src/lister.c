@@ -90,7 +90,10 @@ struct _DOpenLister {
     GHashTable *directory_states;
     GPtrArray *forward_history;
     GFile *listed_dir;
-    gboolean paint_active, paint_select, transfer_move;
+    gboolean paint_active, paint_select;
+    gboolean transfer_active, transfer_started, transfer_move;
+    GPtrArray *transfer_files;
+    GtkWidget *transfer_highlight;
     double press_x, press_y;
     int paint_last;
     GFile *gesture_directory;
@@ -117,15 +120,33 @@ struct _DOpenLister {
     gboolean active;
 };
 
-static DOpenLister *drag_origin = NULL;
-
 static void dopen_lister_load(DOpenLister *self);
 static void mark_active(DOpenLister *self);
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
 
+static void clear_transfer_feedback(DOpenLister *self)
+{
+    if(self->transfer_highlight){
+        gtk_widget_unset_state_flags(self->transfer_highlight,GTK_STATE_FLAG_DROP_ACTIVE);
+        g_clear_object(&self->transfer_highlight);
+    }
+    GtkRoot *root=gtk_widget_get_root(self->root);
+    if(root && self->transfer_started)gtk_widget_set_cursor(GTK_WIDGET(root),NULL);
+}
+
+static void reset_transfer(DOpenLister *self)
+{
+    clear_transfer_feedback(self);
+    self->transfer_active=FALSE;
+    self->transfer_started=FALSE;
+    self->transfer_move=FALSE;
+    g_clear_pointer(&self->transfer_files,g_ptr_array_unref);
+}
+
 static void cancel_paint(DOpenLister *self)
 {
     self->paint_active=FALSE;
+    reset_transfer(self);
     g_clear_object(&self->gesture_directory);
     if(!self->paint_before)return;
     gtk_list_box_unselect_all(GTK_LIST_BOX(self->list_box));
@@ -231,7 +252,7 @@ on_typeahead_key_pressed(GtkEventControllerKey *controller,
     (void)controller;
     (void)keycode;
 
-    if(keyval==GDK_KEY_Escape && self->paint_active){
+    if(keyval==GDK_KEY_Escape && (self->paint_active || self->transfer_active)){
         cancel_paint(self);return TRUE;
     }
     if (!self->active || self->loading)
@@ -779,6 +800,122 @@ on_list_secondary_pressed(GtkGestureClick *gesture,
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
+/* Pick the actual widget under the pointer, not an estimated row offset.
+ * GtkWidget picking accounts for scroller clipping and scroll position. */
+static GtkWidget *gesture_hit(DOpenLister *self,double x,double y)
+{
+    GtkRoot *root=gtk_widget_get_root(self->root);
+    graphene_point_t local=GRAPHENE_POINT_INIT(x,y),global;
+    if(!root || !gtk_widget_compute_point(self->list_box,GTK_WIDGET(root),&local,&global))
+        return NULL;
+    return gtk_widget_pick(GTK_WIDGET(root),global.x,global.y,GTK_PICK_DEFAULT);
+}
+
+static DOpenLister *gesture_lister(GtkWidget *hit)
+{
+    for(GtkWidget *w=hit;w;w=gtk_widget_get_parent(w)){
+        DOpenLister *target=g_object_get_data(G_OBJECT(w),"dopen-lister");
+        if(target)return target;
+    }
+    return NULL;
+}
+
+/* Internal drags are never offered to an external application. In particular,
+ * X11's Ctrl+Shift DND action means LINK, not DOpen's classic Move. Resolve
+ * our own explicit Copy/Move intent, and only accept the other file viewport.
+ * File rows and empty space use the current drawer; actual drawer rows use
+ * that drawer. A scrollbar, header, separator or outside release is no drop. */
+static DOpenLister *transfer_target(DOpenLister *self,double x,double y,
+                                    GFile **destination,GtkWidget **highlight)
+{
+    GtkWidget *hit=gesture_hit(self,x,y);
+    DOpenLister *target=gesture_lister(hit);
+    GtkWidget *row=NULL;
+    gboolean viewport=FALSE;
+    if(!target || target==self || !target->drop_files_func)return NULL;
+    for(GtkWidget *w=hit;w && w!=target->root;w=gtk_widget_get_parent(w)){
+        if(GTK_IS_SCROLLBAR(w))return NULL;
+        if(GTK_IS_LIST_BOX_ROW(w) && gtk_widget_get_parent(w)==target->list_box)row=w;
+        if(w==target->scroller)viewport=TRUE;
+    }
+    if(!viewport)return NULL;
+    if(row && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row),"ami-is-directory"))){
+        GFile *file=g_object_get_data(G_OBJECT(row),"ami-file");
+        /* A stale/unbound drawer row is ambiguous, not a parent drop. */
+        if(!file)return NULL;
+        *destination=g_object_ref(file);
+        if(highlight)*highlight=row;
+    }else{
+        *destination=dopen_lister_get_current_dir(target);
+        if(highlight)*highlight=target->list_box;
+    }
+    return *destination?target:NULL;
+}
+
+static gboolean transfer_is_move(DOpenLister *self,DOpenLister *target)
+{
+    /* Retain the existing Copy-only safeguard for inter-lister cloud drags. */
+    return self->transfer_move && !dopen_lister_is_cloud(self) && !dopen_lister_is_cloud(target);
+}
+
+static void transfer_motion(DOpenLister *self,double x,double y)
+{
+    if(!self->transfer_started &&
+       !gtk_drag_check_threshold(self->list_box,(int)self->press_x,(int)self->press_y,(int)x,(int)y))
+        return;
+    self->transfer_started=TRUE;
+    GtkWidget *highlight=NULL;
+    g_autoptr(GFile) dest=NULL;
+    DOpenLister *target=transfer_target(self,x,y,&dest,&highlight);
+    if(highlight!=self->transfer_highlight){
+        if(self->transfer_highlight){
+            gtk_widget_unset_state_flags(self->transfer_highlight,GTK_STATE_FLAG_DROP_ACTIVE);
+            g_clear_object(&self->transfer_highlight);
+        }
+        if(highlight){
+            self->transfer_highlight=g_object_ref(highlight);
+            gtk_widget_set_state_flags(highlight,GTK_STATE_FLAG_DROP_ACTIVE,FALSE);
+        }
+    }
+    GtkRoot *root=gtk_widget_get_root(self->root);
+    if(root)gtk_widget_set_cursor_from_name(GTK_WIDGET(root),target?
+        (transfer_is_move(self,target)?"move":"copy"):"not-allowed");
+}
+
+static void finish_transfer(DOpenLister *self,double x,double y)
+{
+    /* Release can arrive without a final motion event. Re-pick now. */
+    transfer_motion(self,x,y);
+    if(!self->transfer_started){
+        gboolean was_selected=FALSE;
+        GtkListBoxRow *row=gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box),(int)self->press_y);
+        GFile *file=row?g_object_get_data(G_OBJECT(row),"ami-file"):NULL;
+        for(guint i=0;file && self->paint_before && i<self->paint_before->len;i++)
+            if(g_file_equal(file,g_ptr_array_index(self->paint_before,i)))was_selected=TRUE;
+        /* Preserve the prior Ctrl-click toggle when no drag took place. */
+        cancel_paint(self);
+        if(row){
+            if(was_selected)gtk_list_box_unselect_row(GTK_LIST_BOX(self->list_box),row);
+            else gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),row);
+        }
+        return;
+    }
+    g_autoptr(GFile) dest=NULL;
+    DOpenLister *target=transfer_target(self,x,y,&dest,NULL);
+    if(!target || !self->transfer_files || !self->transfer_files->len){
+        cancel_paint(self);
+        return;
+    }
+    gboolean move=transfer_is_move(self,target);
+    g_autoptr(GPtrArray) files=g_steal_pointer(&self->transfer_files);
+    reset_transfer(self);
+    g_clear_pointer(&self->paint_before,g_ptr_array_unref);
+    /* The application's existing callback schedules the operation at idle.
+     * No file transfer or deletion is performed by the gesture itself. */
+    if(!target->drop_files_func(target,self,files,dest,move,target->drop_files_data))
+        dopen_lister_set_status(self,"The transfer could not be started.");
+}
+
 /* DOpus selection is a paint operation. Transfer is explicitly Ctrl-drag;
  * an ordinary horizontal drawer gesture opens the opposite lister. */
 static void
@@ -790,12 +927,23 @@ on_primary_pressed(GtkGestureClick *gesture, int count, double x, double y,
     GtkListBoxRow *row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)y);
     mark_active(self);
     gtk_widget_grab_focus(self->list_box);
-    if (state & GDK_CONTROL_MASK) return;
+    reset_transfer(self);
     g_clear_pointer(&self->paint_before,g_ptr_array_unref);
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    self->paint_active = count == 1 && row != NULL;
+    self->paint_active=FALSE;
     self->press_x = x; self->press_y = y;
     g_clear_object(&self->gesture_directory);
+    if(state & GDK_CONTROL_MASK){
+        if(count!=1 || !row)return;
+        self->paint_before=dopen_lister_get_selected_files(self);
+        if(!gtk_list_box_row_is_selected(row))
+            gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),row);
+        self->transfer_files=dopen_lister_get_selected_files(self);
+        self->transfer_active=TRUE;
+        self->transfer_move=(state & GDK_SHIFT_MASK)!=0;
+        return;
+    }
+    self->paint_active = count == 1 && row != NULL;
     if (row == NULL) return;
     if (count == 2) {
         on_row_activated(GTK_LIST_BOX(self->list_box), row, self);
@@ -817,6 +965,7 @@ on_primary_motion(GtkEventControllerMotion *controller, double x, double y, gpoi
     GtkListBoxRow *row;
     int index;
     (void)controller;
+    if(self->transfer_active){transfer_motion(self,x,y);return;}
     if (!self->paint_active || (self->gesture_directory != NULL &&
         ABS(x - self->press_x) > ABS(y - self->press_y))) return;
     row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)y);
@@ -835,16 +984,9 @@ on_primary_released(GtkGestureClick *gesture, int count, double x, double y, gpo
 {
     DOpenLister *self = data;
     (void)gesture; (void)count;
-    GtkRoot *root = gtk_widget_get_root(self->root);
-    graphene_point_t local = GRAPHENE_POINT_INIT(x, y), global;
-    GtkWidget *hit = NULL;
-    if (root != NULL && gtk_widget_compute_point(self->list_box, GTK_WIDGET(root), &local, &global))
-        hit = gtk_widget_pick(GTK_WIDGET(root), global.x, global.y, GTK_PICK_DEFAULT);
-    gboolean outside = FALSE;
-    for (GtkWidget *ancestor = hit; ancestor != NULL; ancestor = gtk_widget_get_parent(ancestor)) {
-        DOpenLister *target = g_object_get_data(G_OBJECT(ancestor), "dopen-lister");
-        if (target != NULL) { outside = target != self; break; }
-    }
+    if(self->transfer_active){finish_transfer(self,x,y);return;}
+    DOpenLister *target=gesture_lister(gesture_hit(self,x,y));
+    gboolean outside=target && target!=self;
     if (self->paint_active && self->gesture_directory &&
         ABS(x-self->press_x)>64 && ABS(x-self->press_x)>2*ABS(y-self->press_y)){
         g_autoptr(GFile) directory=g_object_ref(self->gesture_directory);
@@ -860,14 +1002,14 @@ on_primary_released(GtkGestureClick *gesture, int count, double x, double y, gpo
 static void on_paint_drag_update(GtkGestureDrag *gesture,double dx,double dy,gpointer opaque)
 {
     DOpenLister *self=opaque;
-    if(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture)) & GDK_CONTROL_MASK)return;
+    (void)gesture;
     on_primary_motion(NULL,self->press_x+dx,self->press_y+dy,self);
 }
 static void on_paint_drag_end(GtkGestureDrag *gesture,double dx,double dy,gpointer opaque)
 {
     DOpenLister *self=opaque;
     (void)gesture;
-    if(self->paint_active){
+    if(self->paint_active || self->transfer_active){
         on_primary_motion(NULL,self->press_x+dx,self->press_y+dy,self);
         on_primary_released(NULL,1,self->press_x+dx,self->press_y+dy,self);
     }
@@ -876,132 +1018,7 @@ static void on_paint_cancel(GtkGesture *gesture,GdkEventSequence *sequence,gpoin
 {
     (void)gesture;(void)sequence;
     DOpenLister *self=opaque;
-    if(self->paint_active)cancel_paint(self);
-}
-
-static GdkContentProvider *
-on_drag_prepare(GtkDragSource *source,
-                double x,
-                double y,
-                gpointer user_data)
-{
-    (void)x;
-    DOpenLister *self = user_data;
-    GtkListBoxRow *row;
-    g_autoptr(GPtrArray) files = NULL;
-    g_autoptr(GString) payload = NULL;
-
-    GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(source));
-    if (!(state & GDK_CONTROL_MASK)) return NULL;
-    self->transfer_move = (state & GDK_SHIFT_MASK) != 0;
-    row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)y);
-    if (row != NULL &&
-        !gtk_list_box_row_is_selected(row)) {
-        gtk_list_box_select_row(GTK_LIST_BOX(self->list_box), row);
-    }
-
-    files = dopen_lister_get_selected_files(self);
-    if (files == NULL || files->len == 0)
-        return NULL;
-
-    payload = g_string_new("DOPEN-FILES\n");
-    for (guint i = 0; i < files->len; i++) {
-        GFile *file = g_ptr_array_index(files, i);
-        g_autofree char *uri = g_file_get_uri(file);
-        if (uri != NULL) {
-            g_string_append(payload, uri);
-            g_string_append_c(payload, '\n');
-        }
-    }
-
-    /* Do not change a GtkDropTarget controller's propagation phase while a
-     * drag is active. GTK may already have begun a drop event for that
-     * controller; changing the phase mid-drag can re-enter drop handling and
-     * abort in gtk_drop_begin_event(). Same-lister drops are rejected by the
-     * motion/drop callbacks instead. */
-    drag_origin = self;
-    mark_active(self);
-    return gdk_content_provider_new_typed(G_TYPE_STRING, payload->str);
-}
-
-static void
-on_drag_end(GtkDragSource *source,
-            GdkDrag *drag,
-            gboolean delete_data,
-            gpointer user_data)
-{
-    DOpenLister *self = user_data;
-    (void)source;
-    (void)drag;
-    (void)delete_data;
-
-    if (drag_origin == self)
-        drag_origin = NULL;
-}
-
-DOpenLister *
-dopen_lister_get_drag_origin(void)
-{
-    return drag_origin;
-}
-
-GdkDragAction
-dopen_lister_drag_motion(DOpenLister *self, double local_y)
-{
-    GtkListBoxRow *row;
-    gboolean is_directory;
-
-    if (self == NULL || drag_origin == NULL || drag_origin == self)
-        return 0;
-
-    (void)row; (void)is_directory; (void)local_y;
-    return drag_origin->transfer_move && !dopen_lister_is_cloud(self) &&
-           !dopen_lister_is_cloud(drag_origin) ? GDK_ACTION_MOVE : GDK_ACTION_COPY;
-}
-
-gboolean
-dopen_lister_drop_text(DOpenLister *self, const char *text, double local_y)
-{
-    g_auto(GStrv) lines = NULL;
-    g_autoptr(GPtrArray) files = NULL;
-    g_autoptr(GFile) destination = NULL;
-    GtkListBoxRow *row;
-
-    if (self == NULL || text == NULL || drag_origin == NULL || drag_origin == self)
-        return FALSE;
-    if (!g_str_has_prefix(text, "DOPEN-FILES\n"))
-        return FALSE;
-
-    files = g_ptr_array_new_with_free_func(g_object_unref);
-    lines = g_strsplit(text + strlen("DOPEN-FILES\n"), "\n", -1);
-    for (guint i = 0; lines[i] != NULL; i++) {
-        if (*lines[i] == '\0')
-            continue;
-        g_ptr_array_add(files, g_file_new_for_uri(lines[i]));
-    }
-    if (files->len == 0)
-        return FALSE;
-
-    row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)local_y);
-    if (row != NULL && GPOINTER_TO_INT(
-            g_object_get_data(G_OBJECT(row), "ami-is-directory"))) {
-        GFile *row_file = g_object_get_data(G_OBJECT(row), "ami-file");
-        if (row_file != NULL)
-            destination = g_object_ref(row_file);
-    }
-    if (destination == NULL)
-        destination = dopen_lister_get_current_dir(self);
-
-    if (self->drop_files_func == NULL)
-        return FALSE;
-
-    return self->drop_files_func(self,
-                                 drag_origin,
-                                 files,
-                                 destination,
-                                 drag_origin->transfer_move && !(dopen_lister_is_cloud(self) ||
-                                   dopen_lister_is_cloud(drag_origin)),
-                                 self->drop_files_data);
+    if(self->paint_active || self->transfer_active)cancel_paint(self);
 }
 
 static void
@@ -1638,6 +1655,11 @@ dopen_lister_free(gpointer data)
     g_clear_object(&self->listed_dir);
     g_clear_object(&self->gesture_directory);
     g_clear_pointer(&self->paint_before,g_ptr_array_unref);
+    g_clear_pointer(&self->transfer_files,g_ptr_array_unref);
+    if(self->transfer_highlight){
+        gtk_widget_unset_state_flags(self->transfer_highlight,GTK_STATE_FLAG_DROP_ACTIVE);
+        g_clear_object(&self->transfer_highlight);
+    }
     clear_archive_view(self);
     if (self->typeahead_buffer != NULL)
         g_string_free(self->typeahead_buffer, TRUE);
@@ -1840,23 +1862,6 @@ dopen_lister_new(const char *title,
         gtk_widget_add_controller(self->list_box,
                                   GTK_EVENT_CONTROLLER(secondary));
     }
-
-    {
-        GtkDragSource *drag_source = gtk_drag_source_new();
-        gtk_drag_source_set_actions(drag_source,
-                                    GDK_ACTION_COPY | GDK_ACTION_MOVE);
-        g_signal_connect(drag_source,
-                         "prepare",
-                         G_CALLBACK(on_drag_prepare),
-                         self);
-        g_signal_connect(drag_source,
-                         "drag-end",
-                         G_CALLBACK(on_drag_end),
-                         self);
-        gtk_widget_add_controller(self->list_box,
-                                  GTK_EVENT_CONTROLLER(drag_source));
-    }
-
 
     scroller = gtk_scrolled_window_new();
     self->scroller = scroller;
