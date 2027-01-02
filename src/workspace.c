@@ -12,7 +12,7 @@
 #define DOPEN_COLLECTION_MODULE "/usr/lib/dopen/whdget.so"
 #endif
 
-/* One DOpen application window. The Python module runs on the GTK main thread;
+/* One Directory Open application window. The Python module runs on the GTK main thread;
  * worker threads only run the detached image tools, never GTK. */
 static GtkWidget *disk_holder;
 static DOpenOpenVolume open_volume;
@@ -92,7 +92,7 @@ void dopen_workspace_setup(GtkWindow *window, GtkWidget *holder,
 
 static void disk_error(void)
 {
-    GtkWidget *label = gtk_label_new("Disk Manager could not load. Check the DOpen installation and Python GTK dependencies.");
+    GtkWidget *label = gtk_label_new("Disk Manager could not load. Check the Directory Open installation and Python GTK dependencies.");
     gtk_label_set_wrap(GTK_LABEL(label), TRUE);
     gtk_widget_set_margin_top(label, 24);
     gtk_box_append(GTK_BOX(disk_holder), label);

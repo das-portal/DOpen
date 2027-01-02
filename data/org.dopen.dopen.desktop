@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=DOpen
+Name=Directory Open
 GenericName=Dual-pane File Manager
 Comment=Files, Amiga disk images and WHDLoad collections
 Exec=dopen

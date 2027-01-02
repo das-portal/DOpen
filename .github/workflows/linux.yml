@@ -1,7 +1,7 @@
 name: DOpen 2.0 elementary application qualification
 on:
   push:
-    branches: ["dev/2.0-dev9-ui"]
+    branches: ["dev/2.0-dev10-compact"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -64,6 +64,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev9-elementary-amd64
+          name: DOpen-2.0-dev10-elementary-amd64
           path: dist/
           if-no-files-found: error

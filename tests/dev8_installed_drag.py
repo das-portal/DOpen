@@ -48,7 +48,7 @@ def run_case(root, name, move, onto_drawer):
             def find_window():
                 if app.poll() is not None:
                     raise RuntimeError("DOpen exited")
-                result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^DOpen 2.0$"],
+                result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Directory Open 2.0$"],
                                         capture_output=True, text=True)
                 return result.stdout.splitlines()[0] if result.returncode == 0 and result.stdout.strip() else None
             window = wait(find_window)

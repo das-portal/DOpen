@@ -93,6 +93,12 @@ static ScriptEditor *find_editor(GtkDialog **dialog)
     }
     return NULL;
 }
+typedef struct { gboolean done; char *text; } ClipboardRead;
+static void clipboard_read_done(GObject *object,GAsyncResult *result,gpointer data)
+{
+    ClipboardRead *r=data;
+    r->text=gdk_clipboard_read_text_finish(GDK_CLIPBOARD(object),result,NULL);r->done=TRUE;
+}
 static void script_test(const char *root)
 {
     g_autofree char *left=g_build_filename(root,"source drawer",NULL),*right=g_build_filename(root,"dest drawer",NULL);
@@ -120,6 +126,7 @@ static void script_test(const char *root)
     g_autofree char *old_data=g_key_file_to_data(old,NULL,NULL);
     g_assert_true(g_file_set_contents(legacy,old_data,-1,NULL));script_clear(defaults);
     AppState s={0};s.window=gtk_window_new();
+    GtkApplication *css_app=gtk_application_new("org.directoryopen.test",G_APPLICATION_NON_UNIQUE);install_css(css_app);
     s.left=dopen_lister_new("Left",left,FALSE,on_lister_active,&s);
     s.right=dopen_lister_new("Right",right,FALSE,on_lister_active,&s);
     s.active=s.left;s.config=dopen_config_new();
@@ -127,23 +134,56 @@ static void script_test(const char *root)
     GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     gtk_box_append(GTK_BOX(box),dopen_lister_get_widget(s.left));
     gtk_box_append(GTK_BOX(box),dopen_lister_get_widget(s.right));gtk_box_append(GTK_BOX(box),bank);
+    gtk_box_append(GTK_BOX(box),s.bank_selector);
     gtk_window_set_child(GTK_WINDOW(s.window),box);
     gtk_window_set_default_size(GTK_WINDOW(s.window),1280,800);gtk_window_present(GTK_WINDOW(s.window));settle();
     g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(s.script_widgets[0])),==,"My old script");
     g_assert_false(s.scripts[0].enabled);
     for(guint i=0;i<SCRIPT_COUNT;i++)g_assert_true(gtk_widget_get_mapped(s.script_widgets[i]));
+    guint count=0;
+    for(GtkWidget *w=gtk_widget_get_first_child(s.bank_grid);w;w=gtk_widget_get_next_sibling(w)){
+        int col,row,width,height;gtk_grid_query_child(GTK_GRID(s.bank_grid),w,&col,&row,&width,&height);
+        g_assert_cmpint(col,<,6);g_assert_cmpint(row,<,4);g_assert_cmpint(gtk_widget_get_height(w),<=,30);count++;
+    }
+    g_assert_cmpuint(count,==,24);
+    g_assert_cmpint(gtk_widget_get_height(bank),<=,178);
+    g_assert_true(gtk_widget_has_css_class(gtk_widget_get_parent(gtk_widget_get_parent(s.script_widgets[0])),"script-bank"));
+    g_assert_null(strstr(gtk_widget_get_tooltip_text(s.script_widgets[0]),"DOpen"));
     gtk_drop_down_set_selected(GTK_DROP_DOWN(s.bank_selector),1);settle();
     g_assert_true(gtk_widget_get_mapped(s.script_widgets[0]));
     /* Dormant button opens real editor. Cancel does not change the data. */
     g_signal_emit_by_name(s.script_widgets[0],"clicked");settle();
     GtkDialog *dialog=NULL;ScriptEditor *e=find_editor(&dialog);g_assert_nonnull(e);
+    g_assert_cmpuint(RECIPE_COUNT,>=,35);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(e->category),6);
+    gtk_editable_set_text(GTK_EDITABLE(e->search),"Create SHA256");settle();
+    g_assert_nonnull(e->recipe);g_assert_cmpstr(e->recipe->label,==,"Create SHA256");
+    ClipboardRead clipboard={0};
+    g_signal_emit_by_name(e->copy,"clicked");
+    gdk_clipboard_read_text_async(gtk_widget_get_clipboard(e->dialog),NULL,clipboard_read_done,&clipboard);
+    for(int i=0;i<20 && !clipboard.done;i++)settle();
+    g_assert_true(clipboard.done);g_assert_cmpstr(clipboard.text,==,e->recipe->command);g_free(clipboard.text);
+    gtk_list_box_select_row(GTK_LIST_BOX(e->slots),gtk_list_box_get_row_at_index(GTK_LIST_BOX(e->slots),1));
+    g_signal_emit_by_name(e->use,"clicked");
+    g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(e->label[1])),==,"Create SHA256");
+    g_autofree char *inserted=script_text(e->command[1]);g_assert_cmpstr(inserted,==,e->recipe->command);
+    g_assert_cmpstr(s.scripts[1].label,==,"Custom 2");
+    g_assert_true(gtk_check_button_get_active(GTK_CHECK_BUTTON(e->enabled[1])));
+    gtk_editable_set_text(GTK_EDITABLE(e->search),"no example with this name");settle();
+    g_assert_null(e->recipe);g_assert_false(gtk_widget_get_sensitive(e->use));
+    g_assert_false(gtk_widget_get_sensitive(e->copy));
+    const ScriptRecipe missing={"Maintenance","Missing","Missing","missing","directory-open-absent-test-command","test"};
+    g_autofree char *absent=recipe_missing(&missing);g_assert_cmpstr(absent,==,"directory-open-absent-test-command");
+    e->recipe=&missing;recipe_use(GTK_BUTTON(e->use),e);
+    g_assert_false(gtk_check_button_get_active(GTK_CHECK_BUTTON(e->enabled[1])));
     gtk_editable_set_text(GTK_EDITABLE(e->label[0]),"Cancelled edit");
     gtk_dialog_response(dialog,GTK_RESPONSE_CANCEL);
     g_assert_cmpstr(s.scripts[0].label,==,"My old script");
+    g_assert_cmpstr(s.scripts[1].label,==,"Custom 2");
     g_signal_emit_by_name(s.script_widgets[0],"clicked");settle();
     e=find_editor(&dialog);g_assert_nonnull(e);
     gtk_editable_set_text(GTK_EDITABLE(e->label[0]),"New user script");
-    gtk_editable_set_text(GTK_EDITABLE(e->command[0]),"printf '%%s\\n' %f %F %d %D %n > %D/result.txt");
+    script_text_set(e->command[0],"printf '%%s\\n' %f %F %d %D %n > %D/result.txt");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(e->enabled[0]),TRUE);
     gtk_dialog_response(dialog,GTK_RESPONSE_ACCEPT);
     g_assert_cmpstr(s.scripts[0].label,==,"New user script");
@@ -156,6 +196,17 @@ static void script_test(const char *root)
     for(int i=0;i<20 && !g_file_test(output,G_FILE_TEST_EXISTS);i++)settle();
     g_autofree char *actual=NULL,*expected=g_strdup_printf("%s\n%s\n%s\n%s\na 'quoted'.txt\n",file,file,left,right);
     g_assert_true(g_file_get_contents(output,&actual,NULL,NULL));g_assert_cmpstr(actual,==,expected);
+    /* Every curated shell recipe parses after real macro substitution; do not run arbitrary tools. */
+    for(guint i=0;i<RECIPE_COUNT;i++){
+        const ScriptRecipe *r=&script_recipes[i];
+        if(g_str_has_prefix(r->command,"dopen:")){g_assert_cmpint(dopen_command_index(r->command+6),>=,0);continue;}
+        g_autofree char *expanded=expand_macro(&s,r->command);
+        char *args[]={"/bin/sh","-n","-c",expanded,NULL};int status=0;
+        g_autofree char *stderr_text=NULL;
+        g_assert_true(g_spawn_sync(NULL,args,NULL,0,NULL,NULL,NULL,&stderr_text,&status,NULL));
+        if(status)g_error("Invalid recipe %s: %s",r->label,stderr_text);
+    }
+    g_print("PASS %zu curated example commands: valid internal IDs and shell syntax with quoted paths\n",RECIPE_COUNT);
     g_autofree char *macro=expand_macro(&s,s.scripts[4].command);
     char *argv[]={"/bin/sh","-c",macro,NULL};
     g_spawn_sync(NULL,argv,NULL,0,NULL,NULL,NULL,NULL,NULL,NULL);
@@ -175,7 +226,25 @@ static void script_test(const char *root)
     gboolean dropped=FALSE;g_signal_emit_by_name(target,"drop",&v,0.,0.,&dropped);
     g_assert_true(dropped);g_value_unset(&v);g_object_unref(target);g_object_unref(controllers);
     script_load(saved,path,legacy);g_assert_cmpstr(saved[1].label,==,"New user script");script_clear(saved);
-    puts("PASS permanent 16-slot bank, defaults, legacy migration, bank switching, Cancel/Save, shell quoting/execution, SHA256 and reorder persistence");
+    /* Apply the curated SHA example to another slot and persist it. */
+    script_configure(&s,2);settle();e=find_editor(&dialog);g_assert_nonnull(e);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(e->category),6);
+    gtk_editable_set_text(GTK_EDITABLE(e->search),"Create SHA256");settle();
+    g_signal_emit_by_name(e->use,"clicked");gtk_dialog_response(dialog,GTK_RESPONSE_ACCEPT);
+    script_load(saved,path,legacy);g_assert_cmpstr(saved[2].label,==,"Create SHA256");
+    g_assert_true(saved[2].enabled);script_clear(saved);
+    g_assert_true(g_file_test(SCRIPT_COOKBOOK,G_FILE_TEST_IS_REGULAR));
+    script_configure(&s,2);settle();e=find_editor(&dialog);g_assert_nonnull(e);
+    open_cookbook(NULL,e);settle();
+    GListModel *windows=gtk_window_get_toplevels();gboolean cookbook_found=FALSE;
+    for(guint i=0;i<g_list_model_get_n_items(windows);i++){
+        GtkWindow *w=g_list_model_get_item(windows,i);
+        if(g_strcmp0(gtk_window_get_title(w),"Custom button cookbook")==0){
+            cookbook_found=TRUE;gtk_window_destroy(w);g_object_unref(w);break;
+        }g_object_unref(w);
+    }
+    g_assert_true(cookbook_found);gtk_dialog_response(dialog,GTK_RESPONSE_CANCEL);
+    puts("PASS compact four-by-six classic bank, sixteen script slots, library search/category/use, missing dependencies, draft Cancel/Save, legacy migration, quoting/execution, SHA256 and reorder persistence");
 }
 int main(int argc,char **argv)
 {

@@ -2,9 +2,9 @@ DIRECTORY OPEN — THE BUTTON BANK COOKBOOK
 =========================================
 
 This is not a list of boring shortcuts. It is a collection of practical,
-copy-and-paste operations designed around DOpen's two-lister workflow.
+copy-and-paste operations designed around Directory Open's two-lister workflow.
 
-Right-click a Custom button to set its label and command.
+Open Settings → Configure scripted buttons, or right-click a custom slot. The searchable Script Library provides reviewed examples. Recipes in this full reference may need adaptation before use.
 Drag any button onto another to swap their functions. Colours belong to the
 physical position, so rearranging commands does not scramble the button bank.
 
@@ -25,20 +25,20 @@ Shell commands are executed by /bin/sh. Every shell recipe below is written for 
 SHIPPED DEFAULT CUSTOM BUTTONS
 ------------------------------
 A fresh package installation starts with these six commands. Existing
-~/.config/dopen/buttons.ini files are never overwritten. Commands beginning
-with dopen: call a built-in DOpen action rather than /bin/sh.
+~/.config/dopen/buttons.ini and scripts.ini settings are preserved. Commands beginning
+with dopen: call a built-in Directory Open action rather than /bin/sh.
 
 Label: Create SHA256
-Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename -- "$f"); stem=${base%.*}; out="$dir/${stem}-SHA.txt"; (cd -- "$dir" && sha256sum -- "$base") > "$out"; notify-send 'DOpen SHA-256' "Created ${stem}-SHA.txt"
+Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename -- "$f"); stem=${base%.*}; out="$dir/${stem}-SHA.txt"; (cd -- "$dir" && sha256sum -- "$base") > "$out"; notify-send 'Directory Open SHA-256' "Created ${stem}-SHA.txt"
 
 Label: Verify SHA256
-Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); tmp=$(mktemp); (cd -- "$dir" && sha256sum -c -- "$base") >"$tmp" 2>&1; rc=$?; if command -v zenity >/dev/null 2>&1; then zenity --text-info --title='DOpen SHA-256 Verification' --width=620 --height=320 --filename="$tmp"; else xdg-open "$tmp"; fi; rm -f "$tmp"; exit $rc
+Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); tmp=$(mktemp); (cd -- "$dir" && sha256sum -c -- "$base") >"$tmp" 2>&1; rc=$?; if command -v zenity >/dev/null 2>&1; then zenity --text-info --title='Directory Open SHA-256 Verification' --width=620 --height=320 --filename="$tmp"; else xdg-open "$tmp"; fi; rm -f "$tmp"; exit $rc
 
 Label: Convert to FLAC
-Command: mkdir -p %d/FLAC; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn %d/FLAC/"$(basename "${f%.*}").flac"; done; notify-send 'DOpen' 'FLAC conversion complete'
+Command: mkdir -p %d/FLAC; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn %d/FLAC/"$(basename "${f%.*}").flac"; done; notify-send 'Directory Open' 'FLAC conversion complete'
 
 Label: Convert to MP3
-Command: mkdir -p %d/MP3; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn -q:a 2 %d/MP3/"$(basename "${f%.*}").mp3"; done; notify-send 'DOpen' 'MP3 conversion complete'
+Command: mkdir -p %d/MP3; for f in %F; do ffmpeg -hide_banner -loglevel warning -n -i "$f" -vn -q:a 2 %d/MP3/"$(basename "${f%.*}").mp3"; done; notify-send 'Directory Open' 'MP3 conversion complete'
 
 Label: Protect
 Command: dopen:protect
@@ -58,7 +58,7 @@ Optional extras:
 
 sudo apt install gimp audacity vlc pandoc webp
 
-Package names can differ on non-Debian systems. DOpen itself does not require
+Package names can differ on non-Debian systems. Directory Open itself does not require
 these tools; only the matching custom buttons do.
 
 
@@ -71,7 +71,7 @@ of navigation, inspection, creativity, safety and Amiga-aware operations.
 Command: x-terminal-emulator --working-directory=%d
 
 2. Label: Copy Paths
-Command: printf '%s\n' %F | wl-copy && notify-send 'DOpen' 'Selected paths copied'
+Command: printf '%s\n' %F | wl-copy && notify-send 'Directory Open' 'Selected paths copied'
 
 3. Label: Smart Compare
 Command: x-terminal-emulator -e sh -c 'diff -qr %d %D | less; printf "\nPress Enter..."; read x'
@@ -92,7 +92,7 @@ Command: out=%d/DOPEN-GALLERY.html; python3 -c 'import html,sys,os; fs=sys.argv[
 Command: out=%d/dopen-animation.gif; magick -delay 12 -loop 0 %F -resize '1280x720>' "$out" && xdg-open "$out"
 
 9. Label: Archive Anything
-Command: name=$(zenity --entry --title='Create archive' --text='Archive name:' --entry-text='DOpen-Archive.zip') || exit 0; cd %d && 7z a "$name" %F && notify-send 'DOpen' "Created $name"
+Command: name=$(zenity --entry --title='Create archive' --text='Archive name:' --entry-text='DOpen-Archive.zip') || exit 0; cd %d && 7z a "$name" %F && notify-send 'Directory Open' "Created $name"
 
 10. Label: Create SHA256
 Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename -- "$f"); stem=${base%.*}; out="$dir/${stem}-SHA.txt"; (cd -- "$dir" && sha256sum -- "$base") > "$out" && xdg-open "$out"
@@ -100,7 +100,7 @@ Command: f=%f; [ -n "$f" ] || exit 1; dir=$(dirname -- "$f"); base=$(basename --
 Use: select one file. For `binme.txt`, this creates `binme-SHA.txt` in the same drawer. The manifest stores the original filename, not its full path, so it remains portable with the file.
 
 10A. Label: Verify SHA256
-Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); result=$(cd -- "$dir" && sha256sum -c -- "$base" 2>&1); rc=$?; { printf '%s\n\n' "$result"; if [ $rc -eq 0 ]; then printf 'All checks passed.\n'; else printf 'Verification failed.\n'; fi; } | zenity --text-info --title='DOpen SHA-256 Verification' --width=620 --height=320; exit $rc
+Command: sumfile=%f; [ -n "$sumfile" ] || exit 1; dir=$(dirname -- "$sumfile"); base=$(basename -- "$sumfile"); result=$(cd -- "$dir" && sha256sum -c -- "$base" 2>&1); rc=$?; { printf '%s\n\n' "$result"; if [ $rc -eq 0 ]; then printf 'All checks passed.\n'; else printf 'Verification failed.\n'; fi; } | zenity --text-info --title='Directory Open SHA-256 Verification' --width=620 --height=320; exit $rc
 
 Use: select the matching `-SHA.txt` file and press Verify SHA256. This version does not depend on `x-terminal-emulator`; it only uses `sha256sum` and Zenity.
 
@@ -111,10 +111,10 @@ Command: x-terminal-emulator -e sh -c 'jdupes -r %d; printf "\nPress Enter..."; 
 Command: out=%d/UAEM-AUDIT.txt; { printf 'UAEM SIDECAR AUDIT\n===================\n\nMetadata without host file:\n'; find %d -type f -name '*.uaem' -print | while IFS= read -r m; do [ -e "${m%.uaem}" ] || printf '%s\n' "$m"; done; printf '\nHost files with metadata:\n'; find %d -type f -name '*.uaem' -print | while IFS= read -r m; do [ -e "${m%.uaem}" ] && printf '%s  <->  %s\n' "${m%.uaem}" "$m"; done; } > "$out"; xdg-open "$out"
 
 13. Label: Amiga Pair Copy
-Command: for f in %F; do cp -a -- "$f" %D/; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" %D/; [ -e "$f.info" ] && cp -a -- "$f.info" %D/; done; notify-send 'DOpen' 'Files and Amiga companions copied'
+Command: for f in %F; do cp -a -- "$f" %D/; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" %D/; [ -e "$f.info" ] && cp -a -- "$f.info" %D/; done; notify-send 'Directory Open' 'Files and Amiga companions copied'
 
 14. Label: Make Showcase
-Command: out=%d/SHOWCASE; mkdir -p "$out"; for f in %F; do cp -a -- "$f" "$out/"; [ -e "$f.info" ] && cp -a -- "$f.info" "$out/"; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" "$out/"; done; (cd %d && zip -r SHOWCASE.zip SHOWCASE) && notify-send 'DOpen' 'SHOWCASE.zip created'
+Command: out=%d/SHOWCASE; mkdir -p "$out"; for f in %F; do cp -a -- "$f" "$out/"; [ -e "$f.info" ] && cp -a -- "$f.info" "$out/"; [ -e "$f.uaem" ] && cp -a -- "$f.uaem" "$out/"; done; (cd %d && zip -r SHOWCASE.zip SHOWCASE) && notify-send 'Directory Open' 'SHOWCASE.zip created'
 
 15. Label: Open in Amiberry
 Command: amiberry --autoload %f
@@ -127,10 +127,10 @@ TWO-LISTER SUPERPOWERS
 ----------------------
 
 Label: Copy Selection Across
-Command: cp -a -- %F %D/ && notify-send 'DOpen' 'Copied to opposite lister'
+Command: cp -a -- %F %D/ && notify-send 'Directory Open' 'Copied to opposite lister'
 
 Label: Move Selection Across
-Command: zenity --question --title='Move selected items?' --text='Move the selected items to the opposite lister?' || exit 0; mv -- %F %D/ && notify-send 'DOpen' 'Move complete'
+Command: zenity --question --title='Move selected items?' --text='Move the selected items to the opposite lister?' || exit 0; mv -- %F %D/ && notify-send 'Directory Open' 'Move complete'
 
 Label: Sync Selected Across
 Command: rsync -a --info=progress2 %F %D/
@@ -151,10 +151,10 @@ Label: List Missing Opposite
 Command: x-terminal-emulator -e sh -c 'rsync -avn --ignore-existing %d/ %D/; printf "\nPress Enter..."; read x'
 
 Label: Swap-Safe Backup
-Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); mkdir -p %D/DOpen-Backup-$stamp; rsync -a %F %D/DOpen-Backup-$stamp/ && notify-send 'DOpen' "Backup DOpen-Backup-$stamp created"
+Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); mkdir -p %D/DOpen-Backup-$stamp; rsync -a %F %D/DOpen-Backup-$stamp/ && notify-send 'Directory Open' "Backup DOpen-Backup-$stamp created"
 
 Label: Folder Snapshot
-Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); tar -C %d -czf %D/DOpen-Snapshot-$stamp.tar.gz . && notify-send 'DOpen' 'Snapshot written to opposite lister'
+Command: stamp=$(date +%%Y%%m%%d-%%H%%M%%S); tar -C %d -czf %D/DOpen-Snapshot-$stamp.tar.gz . && notify-send 'Directory Open' 'Snapshot written to opposite lister'
 
 
 AMIGA / AMIBERRY MAGIC
@@ -339,7 +339,7 @@ Label: Exact Selected Size
 Command: x-terminal-emulator -e sh -c 'du -ch %F | tail -1; printf "\nPress Enter..."; read x'
 
 Label: Copy Full File List
-Command: find %d -type f -printf '%%P\n' | sort | wl-copy && notify-send 'DOpen' 'Full file list copied'
+Command: find %d -type f -printf '%%P\n' | sort | wl-copy && notify-send 'Directory Open' 'Full file list copied'
 
 
 SAFE BATCH RENAMING
@@ -411,16 +411,16 @@ Command: notify-send 'Directory Open' 'Your custom button bank is alive.'
 
 SAFETY RULES WORTH READING
 --------------------------
-1. DOpen's built-in three-level Undo cannot reverse arbitrary shell macros.
+1. Directory Open's built-in three-level Undo cannot reverse arbitrary shell macros.
 2. Prefer Preview buttons before mirror, delete, rename or overwrite operations.
 3. `%F` expands into separately shell-quoted paths and is safe in `for f in %F`.
 4. `%d` and `%D` are already shell-quoted. Do not wrap them in extra single quotes.
 5. A macro using `%F` needs at least one selected item.
 6. Test powerful recipes on expendable copies before trusting them with a library.
-7. Commands can create files outside DOpen's own operation engine; filesystem
+7. Commands can create files outside Directory Open's own operation engine; filesystem
    monitoring should refresh the lister, but Refresh remains useful while testing.
 8. Never paste commands from strangers into a custom button without reading them.
 
-The best DOpen button bank is personal: keep the operations you perform every day,
+The best Directory Open button bank is personal: keep the operations you perform every day,
 then drag them into the muscle-memory layout that feels right. That is the point —
 not a fixed toolbar, but a tiny programmable workstation living between two listers.

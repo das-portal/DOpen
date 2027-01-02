@@ -71,13 +71,14 @@ static void bank_secondary(GtkGestureClick *gesture,int n,double x,double y,gpoi
 static void bank_selected(GObject *object,GParamSpec *spec,gpointer data) {
  AppState *s=data;(void)spec;guint i=gtk_drop_down_get_selected(GTK_DROP_DOWN(object));if(i<s->config->banks->len){s->config->active=i;compat_bank_rebuild(s);compat_save(s);}
 }
-static void configuration_clicked(GtkButton *b,gpointer data){(void)b;show_configuration(data);}
+static void configuration_clicked(GtkButton *b,gpointer data){(void)b;AppState *s=data;if(s->settings_popover)gtk_popover_popdown(GTK_POPOVER(s->settings_popover));show_configuration(s);}
 static void compat_bank_rebuild(AppState *s) {
  if(!s->bank_grid)return;
  GtkWidget *child;while((child=gtk_widget_get_first_child(s->bank_grid)))gtk_grid_remove(GTK_GRID(s->bank_grid),child);
  DOpenBank *b=g_ptr_array_index(s->config->banks,s->config->active);
  for(guint i=0;i<b->buttons->len;i++) {
   DOpenButton *item=g_ptr_array_index(b->buttons,i);GtkWidget *button=gtk_button_new_with_label(item->label);
+  gtk_label_set_ellipsize(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(button))),PANGO_ELLIPSIZE_END);
   g_autofree char *left=action_hint(s,item->primary);g_autofree char *right=action_hint(s,item->secondary);g_autofree char *tip=g_strdup_printf("Left: %s\nRight: %s",left,right);gtk_widget_set_tooltip_text(button,tip);
   g_object_set_data(G_OBJECT(button),"slot",GUINT_TO_POINTER(i));g_signal_connect(button,"clicked",G_CALLBACK(bank_clicked),s);
   GtkGesture *click=gtk_gesture_click_new();gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click),GDK_BUTTON_SECONDARY);gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click),GTK_PHASE_CAPTURE);g_signal_connect(click,"pressed",G_CALLBACK(bank_secondary),s);gtk_widget_add_controller(button,GTK_EVENT_CONTROLLER(click));
@@ -89,8 +90,26 @@ static void compat_bank_names(AppState *s) {
  g_signal_handlers_block_by_func(s->bank_selector,bank_selected,s);gtk_drop_down_set_model(GTK_DROP_DOWN(s->bank_selector),G_LIST_MODEL(names));gtk_drop_down_set_selected(GTK_DROP_DOWN(s->bank_selector),s->config->active);g_signal_handlers_unblock_by_func(s->bank_selector,bank_selected,s);g_object_unref(names);compat_bank_rebuild(s);
 }
 static GtkWidget *make_command_bank(AppState *s) {
- if(!s->config)compat_load(s);GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);s->bank_selector=gtk_drop_down_new(NULL,NULL);gtk_widget_set_hexpand(s->bank_selector,TRUE);GtkWidget *config=gtk_button_new_with_label("Configure…");g_signal_connect(config,"clicked",G_CALLBACK(configuration_clicked),s);gtk_box_append(GTK_BOX(row),s->bank_selector);gtk_box_append(GTK_BOX(row),config);gtk_box_append(GTK_BOX(box),row);
- s->bank_grid=gtk_grid_new();gtk_grid_set_column_homogeneous(GTK_GRID(s->bank_grid),TRUE);gtk_grid_set_column_spacing(GTK_GRID(s->bank_grid),3);gtk_grid_set_row_spacing(GTK_GRID(s->bank_grid),3);gtk_widget_add_css_class(box,"command-bank");GtkWidget *scroll=gtk_scrolled_window_new();gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll),146);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),220);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),s->bank_grid);gtk_box_append(GTK_BOX(box),scroll);g_signal_connect(s->bank_selector,"notify::selected",G_CALLBACK(bank_selected),s);compat_bank_names(s);gtk_box_append(GTK_BOX(box),make_script_bank(s));return box;
+ if(!s->config)compat_load(s);
+ GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,2);
+ s->bank_selector=gtk_drop_down_new(NULL,NULL);
+ gtk_widget_set_tooltip_text(s->bank_selector,"Choose button bank");
+ gtk_drop_down_set_enable_search(GTK_DROP_DOWN(s->bank_selector),TRUE);
+ s->bank_grid=gtk_grid_new();
+ gtk_grid_set_column_homogeneous(GTK_GRID(s->bank_grid),TRUE);
+ gtk_grid_set_column_spacing(GTK_GRID(s->bank_grid),2);
+ gtk_grid_set_row_spacing(GTK_GRID(s->bank_grid),2);
+ gtk_widget_add_css_class(box,"command-bank");
+ GtkWidget *scroll=gtk_scrolled_window_new();
+ gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
+ gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),160);
+ gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);
+ gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),s->bank_grid);
+ gtk_box_append(GTK_BOX(box),scroll);
+ g_signal_connect(s->bank_selector,"notify::selected",G_CALLBACK(bank_selected),s);
+ compat_bank_names(s);
+ gtk_box_append(GTK_BOX(box),make_script_bank(s));
+ return box;
 }
 
 typedef struct { AppState *app;DOpenConfig *draft;GtkWidget *dialog,*status,*selector,*name,*rows,*path;GtkWidget *keys[DOPEN_COMMAND_COUNT];guint bank; } ConfigEditor;
@@ -172,7 +191,7 @@ static void editor_response(GtkDialog *dialog,int response,gpointer data) {
 }
 static void show_configuration(AppState *s) {
  ConfigEditor *e=g_new0(ConfigEditor,1);e->app=s;g_autofree char *serialized=dopen_config_serialize(s->config,NULL);e->draft=dopen_config_parse(serialized,-1,NULL);e->bank=e->draft->active;
- e->dialog=gtk_dialog_new_with_buttons("DOpen Configuration",GTK_WINDOW(s->window),GTK_DIALOG_MODAL,"Cancel",GTK_RESPONSE_CANCEL,"Save",GTK_RESPONSE_OK,NULL);gtk_window_set_default_size(GTK_WINDOW(e->dialog),920,640);g_object_set_data_full(G_OBJECT(e->dialog),"editor",e,editor_free);
+ e->dialog=gtk_dialog_new_with_buttons("Directory Open Configuration",GTK_WINDOW(s->window),GTK_DIALOG_MODAL,"Cancel",GTK_RESPONSE_CANCEL,"Save",GTK_RESPONSE_OK,NULL);gtk_window_set_default_size(GTK_WINDOW(e->dialog),920,640);g_object_set_data_full(G_OBJECT(e->dialog),"editor",e,editor_free);
  GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,8),*notebook=gtk_notebook_new();gtk_widget_set_vexpand(notebook,TRUE);gtk_box_append(GTK_BOX(box),notebook);
  GtkWidget *shortcuts=gtk_box_new(GTK_ORIENTATION_VERTICAL,4),*scroll=gtk_scrolled_window_new();gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),shortcuts);gtk_notebook_append_page(GTK_NOTEBOOK(notebook),scroll,gtk_label_new("Commands & shortcuts"));
  GtkWidget *help=gtk_label_new("Click a shortcut field and press a sample combination; Backspace clears, Tab advances. Each command has one binding. Scrolling arrows are reserved. Run unbound actions below.");gtk_label_set_wrap(GTK_LABEL(help),TRUE);gtk_box_append(GTK_BOX(shortcuts),help);

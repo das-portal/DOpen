@@ -24,7 +24,7 @@ typedef struct {
     DOpenConfig *config;
     GtkWidget *pages, *files_page, *disk_page, *collection_page;
     GtkEventController *file_shortcuts;
-    GtkWidget *mount_status;
+    GtkWidget *mount_status, *file_status_controls;
     guint mount_status_timer;
     GtkWidget *settings_popover;
     GtkCssProvider *text_css_provider;
@@ -45,6 +45,7 @@ typedef struct {
 
 static void show_configuration(AppState *state);
 static void configuration_clicked(GtkButton *button, gpointer data);
+static void script_config_clicked(GtkButton *button, gpointer data);
 
 static gboolean
 system_prefers_dark(void)
@@ -480,6 +481,9 @@ make_settings_popover(AppState *state,
     GtkWidget *configuration = gtk_button_new_with_label("Configure buttons & shortcuts…");
     g_signal_connect(configuration,"clicked",G_CALLBACK(configuration_clicked),state);
     gtk_box_append(GTK_BOX(box), configuration);
+    GtkWidget *scripts = gtk_button_new_with_label("Configure scripted buttons…");
+    g_signal_connect(scripts,"clicked",G_CALLBACK(script_config_clicked),state);
+    gtk_box_append(GTK_BOX(box), scripts);
 
     return box;
 }
@@ -489,19 +493,12 @@ install_css(GtkApplication *application)
 {
     static const char css[] =
         ".drive-header button { min-width: 22px; min-height: 22px; padding: 0; }\n"
-        ".command-bank { padding: 4px 5px 5px 5px; }\n"
-        ".command-bank button { font-size: 1.12em; padding: 4px 6px; min-height: 25px; }\n"
-        ".command-group { padding: 2px; }\n"
-        ".command-group button { min-height: 26px; padding: 2px 5px; font-size: 1em; }\n"
-        ".command-group button:disabled { opacity: 0.43; }\n"
-        ".group-basic button { background: #315f91; color: white; }\n"
-        ".group-basic button:hover { background: #3e73ab; }\n"
-        ".group-advanced button { background: #5b6470; color: white; }\n"
-        ".group-advanced button:hover { background: #707b88; }\n"
-        ".group-app button { background: #3f5871; color: white; }\n"
-        ".group-app button:hover { background: #506d89; }\n"
-        ".group-archive button { background: #294b6d; color: white; }\n"
-        ".group-archive button:hover { background: #38658f; }\n"
+        ".command-bank { padding: 2px 5px 3px 5px; }\n"
+        ".command-bank button { font-size: 0.94em; padding: 0px 5px; min-height: 21px; }\n"
+        ".command-bank .script-bank button { background-image:none; background-color:mix(@theme_bg_color,#74879e,0.50); color:@theme_fg_color; }\n"
+        ".command-bank .script-bank button:hover { background-color:mix(@theme_bg_color,#74879e,0.67); }\n"
+        ".command-bank .script-bank button:active { background-color:mix(@theme_bg_color,@theme_selected_bg_color,0.4); }\n"
+        ".files-status button, .files-status dropdown button { font-size:0.94em; padding:0px 5px; min-height:21px; }\n"
         ".active-path { outline: 2px solid @theme_selected_bg_color; outline-offset: -2px; }\n";
     GdkDisplay *display = gdk_display_get_default();
 
@@ -819,7 +816,7 @@ static void dispatch_command(AppState *s, const char *action)
     else if (g_str_equal(id,"swap")) shortcut_swap_listers(NULL,NULL,s);
     else if (g_str_equal(id,"help")) {
         GtkWidget *d=gtk_message_dialog_new(GTK_WINDOW(s->window),GTK_DIALOG_MODAL,GTK_MESSAGE_INFO,GTK_BUTTONS_CLOSE,
-          "DOpen workflow: select entries with single click; double click opens. Space switches source. Right-click buttons invokes their alternate function. Hover for shortcuts; F10 configures commands and button banks.");
+          "Directory Open workflow: select entries with single click; double click opens. Space switches source. Right-click buttons invokes their alternate function. Hover for shortcuts; F10 configures commands and button banks.");
         g_signal_connect_swapped(d,"response",G_CALLBACK(gtk_window_destroy),d);gtk_window_present(GTK_WINDOW(d));
     } else dopen_operation_run(id,&s->operations);
 }
@@ -874,6 +871,7 @@ workspace_changed(GObject *object, GParamSpec *spec, gpointer data)
     if (state->file_shortcuts)
         gtk_event_controller_set_propagation_phase(state->file_shortcuts,
             selected == state->files_page ? GTK_PHASE_CAPTURE : GTK_PHASE_NONE);
+    if(state->file_status_controls)gtk_widget_set_visible(state->file_status_controls,selected==state->files_page);
     if (selected == state->disk_page)
         dopen_disk_show(NULL);
     else if (selected == state->collection_page &&
@@ -996,7 +994,7 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     window = gtk_application_window_new(application);
     state->window = window;
-    gtk_window_set_title(GTK_WINDOW(window), "DOpen 2.0");
+    gtk_window_set_title(GTK_WINDOW(window), "Directory Open 2.0");
     gtk_widget_add_css_class(window, "dopen-window");
     gtk_window_set_default_size(GTK_WINDOW(window), window_width, window_height);
     g_object_set_data_full(G_OBJECT(window),
@@ -1009,11 +1007,11 @@ on_activate(GtkApplication *application, gpointer user_data)
                      state);
 
     header = gtk_header_bar_new();
-    title = gtk_label_new("DOpen 2.0");
+    title = gtk_label_new("Directory Open 2.0");
     gtk_widget_add_css_class(title, "title");
     gtk_widget_set_margin_top(title, 4);
     gtk_widget_set_margin_bottom(title, 4);
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(header), title);
+    gtk_header_bar_pack_start(GTK_HEADER_BAR(header), title);
 
 
     settings_button = gtk_menu_button_new();
@@ -1051,7 +1049,14 @@ on_activate(GtkApplication *application, gpointer user_data)
     gtk_widget_set_margin_end(state->mount_status,8);
     gtk_widget_set_margin_top(state->mount_status,3);
     gtk_widget_set_margin_bottom(state->mount_status,3);
-    gtk_box_append(GTK_BOX(shell),state->mount_status);
+    GtkWidget *status_row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+    gtk_widget_add_css_class(status_row,"files-status");
+    gtk_widget_set_margin_end(status_row,5);
+    gtk_widget_set_hexpand(state->mount_status,TRUE);
+    gtk_box_append(GTK_BOX(status_row),state->mount_status);
+    state->file_status_controls=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+    gtk_box_append(GTK_BOX(status_row),state->file_status_controls);
+    gtk_box_append(GTK_BOX(shell),status_row);
     gtk_window_set_child(GTK_WINDOW(window),shell);
     dopen_workspace_setup(GTK_WINDOW(window),state->disk_page,disk_open_volume,disk_show_linux,disk_eject_volume,disk_use_for_games,disk_files_mounted,state);
 
@@ -1134,12 +1139,10 @@ on_activate(GtkApplication *application, gpointer user_data)
 
     GtkWidget *disk_button = gtk_button_new_with_label("Manage selected HDF…");
     gtk_widget_set_tooltip_text(disk_button,"Open Disk Manager for the selected image, or create a new drive");
-    gtk_widget_set_halign(disk_button,GTK_ALIGN_START);
-    gtk_widget_set_margin_start(disk_button,8);
-    gtk_widget_set_margin_top(disk_button,4);
     g_signal_connect(disk_button,"clicked",G_CALLBACK(manage_disk_clicked),state);
-    gtk_box_append(GTK_BOX(root),disk_button);
-    gtk_box_append(GTK_BOX(root), make_command_bank(state));
+    gtk_box_append(GTK_BOX(root),make_command_bank(state));
+    gtk_box_append(GTK_BOX(state->file_status_controls),disk_button);
+    gtk_box_append(GTK_BOX(state->file_status_controls),state->bank_selector);
     install_shortcuts(state);
     g_signal_connect(state->pages,"notify::visible-child",G_CALLBACK(workspace_changed),state);
     state->mount_status_timer=g_timeout_add(750,update_mount_status,state);
@@ -1154,6 +1157,7 @@ main(int argc, char **argv)
     g_autoptr(GtkApplication) app = gtk_application_new(
         "org.dopen.dopen",
         G_APPLICATION_DEFAULT_FLAGS);
+    g_set_application_name("Directory Open");
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     return g_application_run(G_APPLICATION(app), argc, argv);
 }

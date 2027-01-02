@@ -2346,7 +2346,7 @@ G_MODULE_EXPORT char *dopen_collection_v1_mount_status(void){
 G_MODULE_EXPORT gboolean dopen_collection_v1_can_close(void){
     if(!embedded)return TRUE;
     if(embedded->busy||embedded->hdf||embedded->native_dialog){
-        message(embedded,GTK_MESSAGE_WARNING,"Collection operation still open","Finish or cancel the WHDGet operation and close its HDF before quitting DOpen.");
+        message(embedded,GTK_MESSAGE_WARNING,"Collection operation still open","Finish or cancel the WHDGet operation and close its HDF before quitting Directory Open.");
         return FALSE;
     }
     save_settings(embedded);

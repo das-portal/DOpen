@@ -86,21 +86,21 @@ static inline DOpenConfig *dopen_config_new(void) {
     "base=$(basename -- \"$f\"); stem=${base%.*}; "
     "out=\"$dir/${stem}-SHA.txt\"; "
     "(cd -- \"$dir\" && sha256sum -- \"$base\") > \"$out\"; "
-    "notify-send 'DOpen SHA-256' \"Created ${stem}-SHA.txt\"", ""));
+    "notify-send 'Directory Open SHA-256' \"Created ${stem}-SHA.txt\"", ""));
  g_ptr_array_add(b->buttons,dopen_button_new("Verify SHA256","shell:"     "sumfile=%f; [ -n \"$sumfile\" ] || exit 1; "
     "dir=$(dirname -- \"$sumfile\"); base=$(basename -- \"$sumfile\"); "
     "tmp=$(mktemp); (cd -- \"$dir\" && sha256sum -c -- \"$base\") >\"$tmp\" 2>&1; "
     "rc=$?; if command -v zenity >/dev/null 2>&1; then "
-    "zenity --text-info --title='DOpen SHA-256 Verification' --width=620 --height=320 --filename=\"$tmp\"; "
+    "zenity --text-info --title='Directory Open SHA-256 Verification' --width=620 --height=320 --filename=\"$tmp\"; "
     "else xdg-open \"$tmp\"; fi; rm -f \"$tmp\"; exit $rc", ""));
  g_ptr_array_add(b->buttons,dopen_button_new("Convert FLAC","shell:"     "mkdir -p %d/FLAC; for f in %F; do "
     "ffmpeg -hide_banner -loglevel warning -n -i \"$f\" -vn "
     "%d/FLAC/\"$(basename \"${f%.*}\").flac\"; done; "
-    "notify-send 'DOpen' 'FLAC conversion complete'", ""));
+    "notify-send 'Directory Open' 'FLAC conversion complete'", ""));
  g_ptr_array_add(b->buttons,dopen_button_new("Convert MP3","shell:"     "mkdir -p %d/MP3; for f in %F; do "
     "ffmpeg -hide_banner -loglevel warning -n -i \"$f\" -vn -q:a 2 "
     "%d/MP3/\"$(basename \"${f%.*}\").mp3\"; done; "
-    "notify-send 'DOpen' 'MP3 conversion complete'", ""));
+    "notify-send 'Directory Open' 'MP3 conversion complete'", ""));
  g_ptr_array_add(c->banks,b);return c;
 }
 static inline void dopen_config_free(DOpenConfig *c) {

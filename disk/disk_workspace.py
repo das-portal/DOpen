@@ -1,5 +1,5 @@
-"""DOpen's disk-management workspace. Use the existing verified creator and
-read-only probes. File browsing and eject go through DOpen's mount manager."""
+"""Directory Open's disk-management workspace. Use the existing verified creator and
+read-only probes. File browsing and eject go through Directory Open's mount manager."""
 import os
 from pathlib import Path
 import threading
@@ -90,7 +90,7 @@ class DiskWorkspace(Gtk.Box):
         self.detail = ui.lab('', wrap=True)
         self.append(self.detail)
         self.partition_buttons = ui.box(ui.H, 8)
-        self.dopen_menu = Gtk.MenuButton(label='Open in DOpen')
+        self.dopen_menu = Gtk.MenuButton(label='Open in Directory Open')
         self.dopen_pop = Gtk.Popover()
         dopen_actions = ui.box(ui.V, 4, 8)
         self.dopen_write = ui.btn('Read & write…', lambda:self.open_from_menu(False, True), 'flat')
@@ -119,7 +119,7 @@ class DiskWorkspace(Gtk.Box):
         self.append(Gtk.Separator())
         self.append(ui.lab('Resize or repartition existing images', 'heading'))
         self.append(ui.lab('The current LibPFS3 backend cannot resize existing HDFs or populated PFS partitions. '
-                           'Create a new image with the required capacity and copy files in DOpen. '
+                           'Create a new image with the required capacity and copy files in Directory Open. '
                            'The original is left unchanged. Boot and metadata compatibility must be checked separately.', 'dim-label', True))
         self.append(ui.expand(ui.box(), False))
         self.status = ui.lab('', wrap=True)
@@ -240,7 +240,7 @@ class DiskWorkspace(Gtk.Box):
         self.capacity.set_text(str(p))
         self.detail.set_text('')
         if dopen_host.files_mounted(str(p)):
-            self.capacity.set_text('Drive mounted by DOpen — eject to refresh usage and partition details.')
+            self.capacity.set_text('Drive mounted by Directory Open — eject to refresh usage and partition details.')
             self.status.set_text('Eject the image before changing partitions or using it for games and demos.')
             self.controls()
             return
@@ -289,10 +289,10 @@ class DiskWorkspace(Gtk.Box):
             dopen_host.open_volume(image, -1 if idx=='raw' else int(idx), write, linux)
             self.controls()
         if write:
-            ui.confirm(self.owner,'Open in Linux with write access' if linux else 'Open in DOpen with write access',
+            ui.confirm(self.owner,'Open in Linux with write access' if linux else 'Open in Directory Open with write access',
                        'Eject the image from emulators and other tools first. '
-                       'Keep your own verified backup. DOpen uses transaction recovery, with no automatic full-image backup. '
-                       'Eject in DOpen when finished. Continue?',action)
+                       'Keep your own verified backup. Directory Open uses transaction recovery, with no automatic full-image backup. '
+                       'Eject in Directory Open when finished. Continue?',action)
         else: action()
 
     def use_for_games(self):
@@ -326,6 +326,6 @@ def show(path=None):
 def can_close():
     if view is None: return True
     if view.busy or view.wizard or getattr(view.owner,'_chooser',None):
-        ui.warning(view.owner,'Disk operation in progress','Finish or cancel the disk operation before closing DOpen.')
+        ui.warning(view.owner,'Disk operation in progress','Finish or cancel the disk operation before closing Directory Open.')
         return False
     return True

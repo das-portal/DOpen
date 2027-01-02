@@ -158,7 +158,7 @@ static GPtrArray *probe_image(DOpenPFS3Manager *manager, GFile *image, GError **
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
                 "This HDF has a pending PFS3 transaction. Close any mounts or emulators using it "
                 "and preserve the image and its .pfs3-undo file. Run pfs3rw recover IMAGE "
-                "from libPFS3 on the original image in place, then reopen it in DOpen.");
+                "from libPFS3 on the original image in place, then reopen it in Directory Open.");
             return NULL;
         }
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s",
@@ -357,7 +357,7 @@ static gboolean unmount_one(PFS3Mount *mount)
 
     if (mountpoint_is_active(mount->mount_path)) {
         if (mount->mount_id && mountpoint_id(mount->mount_path) != mount->mount_id) {
-            show_error(manager,"Mount identity changed","DOpen will not unmount a replacement filesystem.");
+            show_error(manager,"Mount identity changed","Directory Open will not unmount a replacement filesystem.");
             return FALSE;
         }
         g_autofree char *fusermount = g_find_program_in_path("fusermount3");
@@ -440,7 +440,7 @@ static void launch_linux_folder(PFS3Mount *mount)
     GList files = { .data = folder };
     if (!app || !g_app_info_launch(app, &files, NULL, &error)) {
         show_error(mount->manager, "Could not open in Linux",
-                   error ? error->message : "No default Linux file manager is configured. The image remains mounted in DOpen; eject it when finished.");
+                   error ? error->message : "No default Linux file manager is configured. The image remains mounted in Directory Open; eject it when finished.");
         return;
     }
     mount->linux_opened = TRUE;
@@ -798,7 +798,7 @@ char *dopen_pfs3_mount_status(DOpenPFS3Manager *manager)
         g_string_append_printf(text,"%s: %s · %s · %s",
             (m->linux_opened || m->linux_pending) ? "Linux / Files" : "Files",name,m->label,
             !m->ready?"Opening":!mount_live(m)?"Disconnected — eject and check":
-            m->writable?"Read & write — Eject in DOpen":"Read-only — Eject in DOpen");
+            m->writable?"Read & write — Eject in Directory Open":"Read-only — Eject in Directory Open");
     }
     return g_string_free(text,FALSE);
 }
@@ -809,7 +809,7 @@ gboolean dopen_pfs3_eject_image(DOpenPFS3Manager *manager, GFile *image)
     if (!path) return FALSE;
     PFS3Mount *mount = find_mount(manager,path);
     if (!mount) {
-        show_error(manager,"Image is not open in DOpen","If another tool or emulator has it open, close it there.");
+        show_error(manager,"Image is not open in Directory Open","If another tool or emulator has it open, close it there.");
         return FALSE;
     }
     if (!unmount_one(mount)) return FALSE;
