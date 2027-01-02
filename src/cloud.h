@@ -21,6 +21,8 @@ gboolean dopen_cloud_rclone_available(void);
 GPtrArray *dopen_cloud_list_remotes(GError **error); /* DOpenCloudRemote* */
 DOpenCloudMountResult *dopen_cloud_mount_remote(const char *remote,
                                                 GError **error);
+/* Lexical namespace recognition is separate from this live identity guard. */
+gboolean dopen_cloud_check_path(const char *path, GError **error);
 gboolean dopen_cloud_path_is_mount(const char *path);
 char *dopen_cloud_format_path(const char *path); /* Cloud:Remote/path or NULL */
 char *dopen_cloud_resolve_path(const char *display_path); /* local mount path or NULL */

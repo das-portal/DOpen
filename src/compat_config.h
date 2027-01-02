@@ -26,7 +26,7 @@ static const DOpenCommandSpec dopen_commands[] = {
  {"maximize-left","Maximize left lister","backslash"}, {"center","Center listers","equal"},
  {"help","Help","F1"}, {"buffers","Directory buffers",""}, {"clearbuffers","Clear buffers",""}, {"listerconfig","Lister display",""},
  {"copyas","Copy as",""}, {"moveas","Move as",""}, {"clearsizes","Clear sizes",""},
- {"select","Select by pattern",""}, {"filter","Filter",""}, {"ansiread","ANSI read",""},
+ {"select","Select by pattern",""}, {"filter","Operation filter",""}, {"displayfilter","Display filter",""}, {"ansiread","ANSI read",""},
  {"execute","Execute",""}, {"loopplay","Loop play",""},
  {"duplicate","Duplicate",""}, {"newfile","New file",""}, {"link","Link",""},
  {"invert","Invert selection",""}, {"restore","Restore",""}, {"compare","Compare",""},
@@ -78,7 +78,7 @@ static inline DOpenConfig *dopen_config_new(void) {
  {"Image actions","image",""},{"Compare","compare","checksum"},{"Sync preview","syncpreview",""},
  {"Terminal","terminal",""},{"Open with","openwith",""},{"Information","info","tooltypes"},
  {"Undo","undo","restore"},{"Refresh","refresh",""},{"Open opposite","openopposite","swap"},
- {"Link","link","duplicate"},{"Assign","assign",""},{"Show hidden","hidden",""},{"Lister display","listerconfig",""}
+ {"Link","link","duplicate"},{"Assign","assign",""},{"Show hidden","hidden",""},{"Lister display","listerconfig","displayfilter"}
  };
  b=dopen_bank_new("Linux & Amiga tools");
  for(guint i=0;i<G_N_ELEMENTS(extras);i++)g_ptr_array_add(b->buttons,dopen_button_new(extras[i][0],extras[i][1],extras[i][2]));

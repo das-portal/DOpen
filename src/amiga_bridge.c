@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
 #include "amiga_bridge.h"
+#include "tar_safe.h"
 
 #include <glib/gstdio.h>
 #include <fcntl.h>
@@ -485,6 +486,16 @@ dopen_extract_archive_to(GFile *archive,
                             G_IO_ERROR_NOT_SUPPORTED,
                             "Archive browsing requires a local archive file.");
         return FALSE;
+    }
+
+    if (dopen_safe_tar_name(path)) {
+        g_autofree char *python=g_find_program_in_path("python3");
+        if(!python){
+            g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_NOT_FOUND,"Python 3 is required for safe TAR browsing.");
+            return FALSE;
+        }
+        char *argv[]={python,"-c",(char *)dopen_tar_script,path,(char *)destination,"extract",NULL};
+        return spawn_capture(argv,output,error);
     }
 
     seven_zip = g_find_program_in_path("7zz");

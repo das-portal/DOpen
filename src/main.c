@@ -573,8 +573,11 @@ on_lister_open_opposite(DOpenLister *lister,
         return;
     }
 
-    if (dopen_lister_open_navigable(opposite, directory))
-        dopen_lister_set_status(lister, "Opened in the opposite lister.");
+    if (dopen_lister_open_navigable(opposite, directory)) {
+        on_lister_active(opposite, state);
+        gtk_widget_grab_focus(dopen_lister_get_widget(opposite));
+        dopen_lister_set_status(opposite, "Opened in the opposite lister.");
+    }
 }
 
 

@@ -70,3 +70,6 @@ GdkDragAction dopen_lister_drag_motion(DOpenLister *target, double local_y);
 gboolean dopen_lister_drop_text(DOpenLister *target, const char *text, double local_y);
 
 G_END_DECLS
+
+void dopen_lister_set_operation_filter(DOpenLister *lister, const char *pattern);
+const char *dopen_lister_get_operation_filter(DOpenLister *lister);

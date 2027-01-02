@@ -1,19 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _XOPEN_SOURCE 700
 #include "cloud.h"
 
 #include <gio/gio.h>
 #include <errno.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 
 static GMutex cloud_map_mutex;
 static GHashTable *cloud_mount_labels;
+static GHashTable *cloud_mount_identities;
+static char *mount_identity(const char *path);
 
 static void
 register_cloud_mount(const char *mount_path, const char *remote)
 {
+    g_autofree char *identity = mount_identity(mount_path);
     g_mutex_lock(&cloud_map_mutex);
+    if (cloud_mount_identities == NULL)
+        cloud_mount_identities = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    if (identity != NULL)
+        g_hash_table_replace(cloud_mount_identities, g_canonicalize_filename(mount_path, NULL), g_strdup(identity));
     if (cloud_mount_labels == NULL)
         cloud_mount_labels = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     g_hash_table_replace(cloud_mount_labels,
@@ -98,27 +107,90 @@ mountinfo_escape(const char *path)
     return g_string_free(escaped, FALSE);
 }
 
-static gboolean
-path_is_mounted(const char *path)
+static char *
+mount_identity(const char *path)
 {
     g_autofree char *contents = NULL;
-    g_autofree char *escaped = NULL;
+    g_autofree char *escaped = mountinfo_escape(path);
     g_auto(GStrv) lines = NULL;
-
-    if (path == NULL || !g_file_get_contents("/proc/self/mountinfo",
-                                             &contents,
-                                             NULL,
-                                             NULL))
-        return FALSE;
-
-    escaped = mountinfo_escape(path);
+    char *identity = NULL;
+    if (!g_file_get_contents("/proc/self/mountinfo", &contents, NULL, NULL))
+        return NULL;
     lines = g_strsplit(contents, "\n", -1);
     for (guint i = 0; lines[i] != NULL; i++) {
         g_auto(GStrv) fields = g_strsplit(lines[i], " ", 0);
-        if (g_strv_length(fields) > 4 && g_strcmp0(fields[4], escaped) == 0)
-            return TRUE;
+        const char *separator = strstr(lines[i], " - ");
+        if (g_strv_length(fields) > 4 && g_strcmp0(fields[4], escaped) == 0) {
+            /* Last entry wins for overmounts. A non-rclone overmount fails closed. */
+            g_clear_pointer(&identity, g_free);
+            if (separator != NULL && g_str_has_prefix(separator, " - fuse.rclone "))
+                identity = g_strdup(lines[i]);
+        }
     }
-    return FALSE;
+    return identity;
+}
+
+static gboolean
+path_is_mounted(const char *path)
+{
+    g_autofree char *identity = path != NULL ? mount_identity(path) : NULL;
+    return identity != NULL;
+}
+
+/* Reject aliases into the cloud cache, including destinations whose final
+ * component does not exist yet. They would otherwise bypass cloud-specific
+ * copy-before-delete logic. Resolve the nearest existing parent. */
+static gboolean cloud_alias(const char *path)
+{
+    if(!path)return FALSE;
+    g_autofree char *candidate=g_canonicalize_filename(path,NULL);
+    g_autofree char *root=cloud_mount_root();
+    g_autofree char *resolved_root=realpath(root,NULL);
+    if(!resolved_root)return FALSE;
+    for(;;){
+        g_autofree char *resolved=realpath(candidate,NULL);
+        if(resolved){
+            gsize len=strlen(resolved_root);
+            return g_str_has_prefix(resolved,resolved_root) &&
+                (resolved[len]=='\0'||resolved[len]==G_DIR_SEPARATOR);
+        }
+        if(g_str_equal(candidate,"/"))return FALSE;
+        char *parent=g_path_get_dirname(candidate);
+        g_free(candidate);candidate=parent;
+    }
+}
+
+gboolean
+dopen_cloud_check_path(const char *path, GError **error)
+{
+    g_autofree char *canonical = NULL;
+    gboolean valid = FALSE;
+    if (!dopen_cloud_path_is_mount(path)) {
+        if(!cloud_alias(path))return TRUE;
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_CLOSED,"Open cloud files through their registered Cloud location, not a local alias.");
+        return FALSE;
+    }
+    canonical = g_canonicalize_filename(path, NULL);
+    g_mutex_lock(&cloud_map_mutex);
+    if (cloud_mount_identities != NULL) {
+        GHashTableIter iter;
+        gpointer key, value;
+        g_hash_table_iter_init(&iter, cloud_mount_identities);
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            gsize length = strlen(key);
+            if (g_str_has_prefix(canonical, key) &&
+                (canonical[length] == '\0' || canonical[length] == G_DIR_SEPARATOR)) {
+                g_autofree char *current = mount_identity(key);
+                valid = current != NULL && g_str_equal(current, value);
+                break;
+            }
+        }
+    }
+    g_mutex_unlock(&cloud_map_mutex);
+    if (!valid)
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CLOSED,
+                            "Cloud mount is unavailable or changed. Reconnect before continuing.");
+    return valid;
 }
 
 void
@@ -251,6 +323,16 @@ dopen_cloud_mount_remote(const char *remote, GError **error)
     result = g_new0(DOpenCloudMountResult, 1);
     result->mount_path = g_strdup(mount_path);
     if (path_is_mounted(mount_path)) {
+        g_autofree char *identity = mount_identity(mount_path);
+        g_autofree char *remote_source = g_strdup_printf("%s:", remote);
+        g_autofree char *escaped_source = mountinfo_escape(remote_source);
+        g_autofree char *expected = g_strdup_printf(" - fuse.rclone %s ", escaped_source);
+        if (identity == NULL || strstr(identity, expected) == NULL) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                                "Cloud mount belongs to a different remote.");
+            dopen_cloud_mount_result_free(result);
+            return NULL;
+        }
         register_cloud_mount(mount_path, remote);
         return result;
     }
@@ -303,6 +385,7 @@ dopen_cloud_mount_remote(const char *remote, GError **error)
     }
 
     register_cloud_mount(mount_path, remote);
+    if(!dopen_cloud_check_path(mount_path,error)){dopen_cloud_mount_result_free(result);return NULL;}
     result->mounted_by_dopen = TRUE;
     return result;
 }

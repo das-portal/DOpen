@@ -4,6 +4,8 @@
 #include "amiga_bridge.h"
 #include "cloud.h"
 #include "pfs3_mount.h"
+#include "pattern.h"
+#include "tar_safe.h"
 
 #include <gio/gio.h>
 #include <glib/gstdio.h>
@@ -22,6 +24,24 @@ typedef struct {
     GCancellable *cancellable;
     goffset current_total;
 } TransferProgress;
+
+/* Keep the existing qualified Amiga mount guard and also fail closed for
+ * disconnected/replaced cloud mounts. Ordinary native files are unaffected. */
+static gboolean operation_check_file(GFile *file, GError **error)
+{
+    if (!file) {
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_ARGUMENT,"No file or drawer is open.");
+        return FALSE;
+    }
+    g_autofree char *path=g_file_get_path(file);
+    return dopen_pfs3_check_file(file,error) &&
+           (!path || dopen_cloud_check_path(path,error));
+}
+static gboolean operation_is_cloud(GFile *file)
+{
+    g_autofree char *path=file?g_file_get_path(file):NULL;
+    return path && dopen_cloud_path_is_mount(path);
+}
 
 static TransferProgress *active_progress = NULL;
 
@@ -305,6 +325,7 @@ copy_cloud_file_to_local(GFile *source,
     guint8 buffer[256 * 1024];
 
     progress_set_item(source);
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return FALSE;
     input = g_file_read(source, active_progress != NULL ? active_progress->cancellable : NULL, error);
     if (input == NULL)
         return FALSE;
@@ -343,10 +364,12 @@ copy_cloud_file_to_local(GFile *source,
     if (!g_output_stream_close(G_OUTPUT_STREAM(output), NULL, error))
         return FALSE;
 
-    return g_input_stream_close(G_INPUT_STREAM(input), NULL, error);
+    return g_input_stream_close(G_INPUT_STREAM(input), NULL, error) &&
+           operation_check_file(source,error) && operation_check_file(target,error);
 }
 
 static gboolean delete_tree_file(GFile *file, GError **error);
+static gboolean delete_tree_guarded(GFile *file, GFile *destination, GError **error);
 
 static gboolean
 copy_tree_to(GFile *source,
@@ -357,7 +380,7 @@ copy_tree_to(GFile *source,
     g_autoptr(GError) local_error = NULL;
     if (error == NULL)
         error = &local_error;
-    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return FALSE;
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return FALSE;
     GFileType type = g_file_query_file_type(source,
                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                              NULL);
@@ -385,13 +408,14 @@ copy_tree_to(GFile *source,
             copy_flags |= G_FILE_COPY_ALL_METADATA;
 
         progress_set_item(source);
+        if (!operation_check_file(source,error) || !operation_check_file(target,error)) return FALSE;
         return g_file_copy(source,
                            target,
                            copy_flags,
                            active_progress != NULL ? active_progress->cancellable : NULL,
                            active_progress != NULL ? progress_copy_cb : NULL,
                            active_progress,
-                           error) && dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error);
+                           error) && operation_check_file(source,error) && operation_check_file(target,error);
     }
 
     if (active_progress != NULL && g_cancellable_is_cancelled(active_progress->cancellable)) {
@@ -399,6 +423,7 @@ copy_tree_to(GFile *source,
         return FALSE;
     }
     progress_set_item(source);
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return FALSE;
 
     if (!g_file_make_directory(target, active_progress != NULL ? active_progress->cancellable : NULL, error))
         return FALSE;
@@ -449,7 +474,7 @@ copy_tree_to(GFile *source,
                                    NULL);
         }
     }
-    return dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error);
+    return operation_check_file(source,error) && operation_check_file(target,error);
 }
 
 /* GIO can move ordinary files across filesystems, but deliberately refuses to
@@ -470,7 +495,15 @@ move_tree_to(GFile *source,
     if (destination_must_be_preserved != NULL)
         *destination_must_be_preserved = FALSE;
 
-    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return FALSE;
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return FALSE;
+    if (operation_is_cloud(source) || operation_is_cloud(target)) {
+        if (!copy_tree_to(source,target,G_FILE_COPY_NONE,error)) return FALSE;
+        if (destination_must_be_preserved) *destination_must_be_preserved = TRUE;
+        if (!operation_check_file(source,error) || !operation_check_file(target,error) ||
+            !delete_tree_guarded(source,target,error)) return FALSE;
+        if (destination_must_be_preserved) *destination_must_be_preserved = FALSE;
+        return TRUE;
+    }
     if (g_file_move(source,
                     target,
                     G_FILE_COPY_NOFOLLOW_SYMLINKS,
@@ -478,7 +511,7 @@ move_tree_to(GFile *source,
                     NULL,
                     NULL,
                     &move_error)) {
-        if (dopen_pfs3_check_file(source,error) && dopen_pfs3_check_file(target,error)) return TRUE;
+        if (operation_check_file(source,error) && operation_check_file(target,error)) return TRUE;
         if (destination_must_be_preserved) *destination_must_be_preserved = TRUE;
         return FALSE;
     }
@@ -502,7 +535,7 @@ move_tree_to(GFile *source,
 
     if (destination_must_be_preserved != NULL)
         *destination_must_be_preserved = TRUE;
-    if (!delete_tree_file(source, error)) {
+    if (!delete_tree_guarded(source, target, error)) {
         if (error != NULL && *error != NULL)
             g_prefix_error(error,
                            "The drawer was copied safely, but its original could not be completely removed: ");
@@ -515,14 +548,14 @@ move_tree_to(GFile *source,
 }
 
 static gboolean
-delete_tree_file(GFile *file, GError **error)
+delete_tree_guarded(GFile *file, GFile *destination, GError **error)
 {
     g_autoptr(GError) local_error = NULL;
     g_autoptr(GFileInfo) file_info = NULL;
     if (error == NULL)
         error = &local_error;
 
-    if (!dopen_pfs3_check_file(file,error)) return FALSE;
+    if (!operation_check_file(file,error) || (destination && !operation_check_file(destination,error))) return FALSE;
     file_info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
                                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                                  NULL, error);
@@ -552,14 +585,19 @@ delete_tree_file(GFile *file, GError **error)
                 break;
             g_autoptr(GFile) child = g_file_get_child(
                 file, g_file_info_get_name(info));
-            if (!delete_tree_file(child, error))
+            if (!delete_tree_guarded(child, destination, error))
                 return FALSE;
         }
         if (error != NULL && *error != NULL)
             return FALSE;
     }
 
+    if (!operation_check_file(file,error) || (destination && !operation_check_file(destination,error))) return FALSE;
     return g_file_delete(file, NULL, error);
+}
+static gboolean delete_tree_file(GFile *file,GError **error)
+{
+    return delete_tree_guarded(file,NULL,error);
 }
 
 static gboolean
@@ -735,6 +773,7 @@ typedef enum {
     UNDO_RESTORE_TRASH,
     UNDO_MOVE_BACK,
     UNDO_DELETE_CREATED,
+    UNDO_REMOVE_EMPTY_DIR,
     UNDO_RESTORE_BACKUP
 } UndoActionType;
 
@@ -1186,6 +1225,7 @@ query_entry_exists(GFile *file, gboolean *exists, GError **error)
     g_autoptr(GFileInfo) info = NULL;
     *exists = FALSE;
     if (file == NULL) return TRUE;
+    if (!operation_check_file(file,error)) return FALSE;
     info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_TYPE,
                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
                              NULL, &query_error);
@@ -1230,12 +1270,9 @@ transfer_one_to_target(DOpenOperationContext *ctx,
     g_autofree char *main_signature = NULL;
     g_autofree char *sidecar_signature = NULL;
     gboolean move_destination_must_be_preserved = FALSE;
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return TRANSFER_FAILED;
     gboolean source_is_directory =
-        g_file_query_file_type(source,
-                               G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
-                               NULL) == G_FILE_TYPE_DIRECTORY;
-
-    if (!dopen_pfs3_check_file(source,error) || !dopen_pfs3_check_file(target,error)) return TRANSFER_FAILED;
+        g_file_query_file_type(source,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)==G_FILE_TYPE_DIRECTORY;
     if (source_path == NULL) {
         g_set_error_literal(error,
                             G_IO_ERROR,
@@ -1294,6 +1331,8 @@ transfer_one_to_target(DOpenOperationContext *ctx,
         target_had_sidecar = FALSE;
     }
 
+    if (!operation_check_file(source,error) || !operation_check_file(target,error)) return TRANSFER_FAILED;
+
     /* Back up every conflicting object before deleting anything. This keeps a
      * failed sidecar backup from removing the user's main file. */
     if (target_had_main) {
@@ -1333,20 +1372,15 @@ transfer_one_to_target(DOpenOperationContext *ctx,
 
     if (source_has_sidecar && target_sidecar != NULL) {
         attempted_sidecar = TRUE;
+        gboolean preserve_sidecar = FALSE;
         gboolean sidecar_ok = move
-            ? g_file_move(source_sidecar,
-                          target_sidecar,
-                          G_FILE_COPY_NOFOLLOW_SYMLINKS,
-                          NULL,
-                          NULL,
-                          NULL,
-                          error)
+            ? move_tree_to(source_sidecar,target_sidecar,&preserve_sidecar,error)
             : copy_tree_to(source_sidecar,
                            target_sidecar,
                            G_FILE_COPY_NONE,
                            error);
         if (!sidecar_ok) {
-            if (move && (g_file_query_exists(target_sidecar, NULL) ||
+            if (move && (preserve_sidecar || g_file_query_exists(target_sidecar, NULL) ||
                          !g_file_query_exists(source_sidecar, NULL))) {
                 retain_transfer_backups(ctx, error);
                 return TRANSFER_FAILED;
@@ -1496,6 +1530,137 @@ transfer_one(DOpenOperationContext *ctx,
                                   error);
 }
 
+/* Snapshot matching leaves before changing anything. Drawers are traversal
+ * paths, not matches; a filtered Move never removes a source drawer or
+ * unselected descendants. Associated .uaem files travel with their primary. */
+static gboolean collect_matching(GFile *file,GRegex *pattern,GPtrArray *out,
+                                 guint depth,GError **error)
+{
+    if (depth>128 || out->len>=1000000) {
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"Filtered workset exceeds the safety limit.");
+        return FALSE;
+    }
+    if (!operation_check_file(file,error)) return FALSE;
+    g_autoptr(GFileInfo) info=g_file_query_info(file,"standard::type,standard::name",
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,error);
+    if (!info) return FALSE;
+    if (g_file_info_get_file_type(info)!=G_FILE_TYPE_DIRECTORY) {
+        g_autofree char *name=g_file_get_basename(file);
+        if (dopen_pattern_matches(pattern,name) && !uaem_sidecar_has_primary(file))
+            g_ptr_array_add(out,g_object_ref(file));
+        return TRUE;
+    }
+    g_autoptr(GFileEnumerator) it=g_file_enumerate_children(file,"standard::name",
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,error);
+    if(!it) return FALSE;
+    for (;;) {
+        if (!operation_check_file(file,error)) return FALSE;
+        if(active_progress && g_cancellable_is_cancelled(active_progress->cancellable)) {
+            g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_CANCELLED,"Operation cancelled.");
+            return FALSE;
+        }
+        g_autoptr(GFileInfo) child=g_file_enumerator_next_file(it,NULL,error);
+        if(!child) return !*error;
+        g_autoptr(GFile) entry=g_file_get_child(file,g_file_info_get_name(child));
+        if(!collect_matching(entry,pattern,out,depth+1,error))return FALSE;
+    }
+}
+
+static GPtrArray *filtered_workset(GPtrArray *files,const char *filter,GError **error)
+{
+    if (!filter || !*filter) return g_ptr_array_ref(files);
+    g_autoptr(GRegex) pattern=dopen_pattern_compile(filter,error);
+    if(!pattern)return NULL;
+    GPtrArray *work=g_ptr_array_new_with_free_func(g_object_unref);
+    for(guint i=0;i<files->len;i++)
+        if(!collect_matching(g_ptr_array_index(files,i),pattern,work,0,error)) {
+            g_ptr_array_unref(work);return NULL;
+        }
+    return work;
+}
+
+/* Existing directories are merged, never replaced wholesale. Undo only
+ * removes directories we created, and only when they are empty. */
+static gboolean ensure_filtered_dir(GFile *dir,GFile *boundary,UndoEntry *undo,GError **error)
+{
+    if (!operation_check_file(dir,error))return FALSE;
+    if (g_file_equal(dir,boundary)) {
+        GFileType type=g_file_query_file_type(dir,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL);
+        if(type==G_FILE_TYPE_DIRECTORY)return TRUE;
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_NOT_DIRECTORY,"Destination is not a real drawer.");
+        return FALSE;
+    }
+    if(!g_file_has_prefix(dir,boundary)){
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_FILENAME,"Target escapes destination.");
+        return FALSE;
+    }
+    g_autoptr(GFile) parent=g_file_get_parent(dir);
+    if(!ensure_filtered_dir(parent,boundary,undo,error))return FALSE;
+    gboolean exists=FALSE;
+    if(!query_entry_exists(dir,&exists,error))return FALSE;
+    if(exists){
+        if(g_file_query_file_type(dir,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)==G_FILE_TYPE_DIRECTORY)return TRUE;
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_EXISTS,"A filtered target drawer collides with a file or link.");
+        return FALSE;
+    }
+    if(!g_file_make_directory(dir,NULL,error))return FALSE;
+    g_autofree char *path=g_file_get_path(dir);
+    undo_entry_add(undo,UNDO_REMOVE_EMPTY_DIR,path,NULL,NULL);
+    return operation_check_file(dir,error);
+}
+
+static TransferResult transfer_filtered_target(DOpenOperationContext *ctx,GFile *source,GFile *target,
+    gboolean move,const char *operation,ConflictState *conflicts,UndoEntry *undo,
+    const char *filter,GError **error)
+{
+    if(!filter || !*filter)
+        return transfer_one_to_target(ctx,source,target,move,move,operation,conflicts,undo,error);
+    g_autoptr(GRegex) pattern=dopen_pattern_compile(filter,error);
+    if(!pattern)return TRANSFER_FAILED;
+    if(!operation_check_file(source,error)||!operation_check_file(target,error))return TRANSFER_FAILED;
+    if(g_file_query_file_type(source,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)!=G_FILE_TYPE_DIRECTORY){
+        g_autofree char *name=g_file_get_basename(source);
+        return dopen_pattern_matches(pattern,name)?
+            transfer_one_to_target(ctx,source,target,move,move,operation,conflicts,undo,error):TRANSFER_SKIPPED;
+    }
+    if(transfer_overlaps(source,target,TRUE)){
+        g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_WOULD_RECURSE,"Filtered source and destination drawers overlap.");
+        return TRANSFER_FAILED;
+    }
+    g_autoptr(GPtrArray) work=g_ptr_array_new_with_free_func(g_object_unref);
+    if(!collect_matching(source,pattern,work,0,error))return TRANSFER_FAILED;
+    g_autoptr(GFile) boundary=g_file_get_parent(target);
+    gboolean changed=FALSE;
+    for(guint i=0;i<work->len;i++){
+        GFile *leaf=g_ptr_array_index(work,i);
+        g_autofree char *relative=g_file_get_relative_path(source,leaf);
+        if(!relative){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_FILENAME,"Invalid filtered relative path.");return TRANSFER_FAILED;}
+        g_autoptr(GFile) to=g_file_resolve_relative_path(target,relative);
+        g_autoptr(GFile) parent=g_file_get_parent(to);
+        if(!operation_check_file(leaf,error))return TRANSFER_FAILED;
+        /* A file that changed into a directory after enumeration must not
+         * silently turn into an unfiltered recursive move. */
+        if(g_file_query_file_type(leaf,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)==G_FILE_TYPE_DIRECTORY){
+            g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"Filtered source changed during transfer.");return TRANSFER_FAILED;
+        }
+        if(!ensure_filtered_dir(parent,boundary,undo,error))return TRANSFER_FAILED;
+        TransferResult result=transfer_one_to_target(ctx,leaf,to,move,move,operation,conflicts,undo,error);
+        if(result==TRANSFER_FAILED || result==TRANSFER_CANCELLED)return result;
+        if(result==TRANSFER_DONE)changed=TRUE;
+    }
+    return changed?TRANSFER_DONE:TRANSFER_SKIPPED;
+}
+
+static TransferResult transfer_filtered(DOpenOperationContext *ctx,GFile *source,GFile *dest,
+    gboolean move,const char *operation,ConflictState *conflicts,UndoEntry *undo,
+    const char *filter,GError **error)
+{
+    g_autofree char *name=g_file_get_basename(source);
+    if(!name){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_FILENAME,"Missing source name.");return TRANSFER_FAILED;}
+    g_autoptr(GFile) target=g_file_get_child(dest,name);
+    return transfer_filtered_target(ctx,source,target,move,operation,conflicts,undo,filter,error);
+}
+
 gboolean
 dopen_operation_transfer_files(DOpenOperationContext *ctx,
                                DOpenLister *source,
@@ -1507,6 +1672,7 @@ dopen_operation_transfer_files(DOpenOperationContext *ctx,
     g_autoptr(GFile) destination = NULL;
     g_autoptr(GError) error = NULL;
     ConflictState conflicts = {0};
+    g_autofree char *filter=g_strdup(dopen_lister_get_operation_filter(source));
     UndoEntry *undo = undo_entry_new(move ? "Move" : "Copy");
     guint done = 0;
     gboolean cancelled = FALSE;
@@ -1540,6 +1706,11 @@ dopen_operation_transfer_files(DOpenOperationContext *ctx,
      * directory.  Moving to an open Trash lister must create freedesktop
      * Trash metadata through the same path as the Trash command. */
     if (g_file_has_uri_scheme(destination, "trash")) {
+        if(filter && *filter && move) {
+            status(ctx,"Clear the operation filter before moving whole items to Trash.");
+            undo_entry_free(undo);
+            return FALSE;
+        }
         undo_entry_free(undo);
         if (!move) {
             dopen_lister_set_status(target,
@@ -1559,14 +1730,14 @@ dopen_operation_transfer_files(DOpenOperationContext *ctx,
     progress = progress_begin(ctx, move ? "Moving files" : "Copying files");
 
     for (guint i = 0; i < files->len; i++) {
-        TransferResult result = transfer_one(ctx,
+        TransferResult result = transfer_filtered(ctx,
                                              g_ptr_array_index(files, i),
                                              destination,
-                                             move,
                                              move,
                                              move ? "Move conflict" : "Copy conflict",
                                              &conflicts,
                                              undo,
+                                             filter,
                                              &error);
         if (result == TRANSFER_DONE)
             done++;
@@ -1611,6 +1782,7 @@ do_copy_move(DOpenOperationContext *ctx, gboolean move)
     g_autoptr(GFile) destination = dopen_lister_get_current_dir(other_lister(ctx));
     g_autoptr(GError) error = NULL;
     ConflictState conflicts = {0};
+    g_autofree char *filter=g_strdup(dopen_lister_get_operation_filter(ctx->active));
     UndoEntry *undo = undo_entry_new(move ? "Move" : "Copy");
     guint done = 0;
     gboolean cancelled = FALSE;
@@ -1632,6 +1804,11 @@ do_copy_move(DOpenOperationContext *ctx, gboolean move)
     }
 
     if (g_file_has_uri_scheme(destination, "trash")) {
+        if(filter && *filter && move) {
+            status(ctx,"Clear the operation filter before moving whole items to Trash.");
+            undo_entry_free(undo);
+            return;
+        }
         undo_entry_free(undo);
         if (!move) {
             status(ctx, "Copy into Trash is not supported; use Move or Trash.");
@@ -1652,14 +1829,14 @@ do_copy_move(DOpenOperationContext *ctx, gboolean move)
     progress = progress_begin(ctx, move ? "Moving files" : "Copying files");
 
     for (guint i = 0; i < selected->len; i++) {
-        TransferResult result = transfer_one(ctx,
+        TransferResult result = transfer_filtered(ctx,
                                              g_ptr_array_index(selected, i),
                                              destination,
-                                             move,
                                              move,
                                              move ? "Move conflict" : "Copy conflict",
                                              &conflicts,
                                              undo,
+                                             filter,
                                              &error);
         if (result == TRANSFER_DONE)
             done++;
@@ -1730,6 +1907,7 @@ create_empty_item_direct(GFile *target,
     g_autofree char *path = NULL;
     g_autofree char *signature = NULL;
 
+    if (!operation_check_file(target,error)) return FALSE;
     if (g_file_query_exists(target, NULL)) {
         g_set_error_literal(error,
                             G_IO_ERROR,
@@ -1852,6 +2030,192 @@ text_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
     g_free(data);
 }
 
+typedef struct {
+    DOpenOperationContext *ctx;
+    DOpenLister *source_lister,*dest_lister;
+    GFile *directory;
+    GPtrArray *files;
+    GPtrArray *entries;
+    GtkWidget *pattern;
+    char *filter;
+    const char *kind;
+} NamedDialog;
+
+static void named_dialog_free(NamedDialog *data)
+{
+    g_object_unref(data->directory);
+    g_ptr_array_unref(data->files);
+    g_ptr_array_unref(data->entries);
+    g_free(data->filter);
+    g_free(data);
+}
+
+/* Expand only documented tokens; other text is literal. */
+static char *expand_name_pattern(const char *pattern,const char *name,guint index)
+{
+    const char *dot=strrchr(name,'.');
+    g_autofree char *stem=(dot && dot!=name)?g_strndup(name,dot-name):g_strdup(name);
+    const char *extension=(dot && dot!=name)?dot:"";
+    GString *out=g_string_new(NULL);
+    for(const char *p=pattern;*p;) {
+        if(g_str_has_prefix(p,"{name}")){g_string_append(out,name);p+=6;}
+        else if(g_str_has_prefix(p,"{stem}")){g_string_append(out,stem);p+=6;}
+        else if(g_str_has_prefix(p,"{ext}")){g_string_append(out,extension);p+=5;}
+        else if(g_str_has_prefix(p,"{n}")){g_string_append_printf(out,"%u",index+1);p+=3;}
+        else g_string_append_c(out,*p++);
+    }
+    return g_string_free(out,FALSE);
+}
+static void named_pattern_preview(GtkButton *button,gpointer user_data)
+{
+    (void)button;
+    NamedDialog *data=user_data;
+    const char *pattern=gtk_editable_get_text(GTK_EDITABLE(data->pattern));
+    for(guint i=0;i<data->files->len;i++){
+        g_autofree char *name=g_file_get_basename(g_ptr_array_index(data->files,i));
+        g_autofree char *expanded=expand_name_pattern(pattern,name,i);
+        gtk_editable_set_text(GTK_EDITABLE(g_ptr_array_index(data->entries,i)),expanded);
+    }
+}
+static void named_dialog_response(GtkDialog *dialog,int response,gpointer user_data)
+{
+    NamedDialog *data=user_data;
+    DOpenOperationContext *ctx=data->ctx;
+    if(response!=GTK_RESPONSE_OK){gtk_window_destroy(GTK_WINDOW(dialog));named_dialog_free(data);return;}
+    g_auto(GStrv) names=g_new0(char*,data->files->len+1);
+    g_autoptr(GHashTable) claimed=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,NULL);
+    g_autoptr(GError) error=NULL;
+    gboolean move=g_str_equal(data->kind,"rename")||g_str_equal(data->kind,"moveas");
+    /* Validate the entire batch before touching anything. Reserve both main
+     * and companion names, and never overwrite another selected source. */
+    for(guint i=0;i<data->files->len;i++){
+        const char *name=gtk_editable_get_text(GTK_EDITABLE(g_ptr_array_index(data->entries,i)));
+        if(!valid_new_item_name(name,&error))goto invalid;
+        names[i]=g_strdup(name);
+        g_autoptr(GFile) target=g_file_get_child(data->directory,name);
+        g_autoptr(GFile) side=uaem_sidecar_for(target);
+        g_autofree char *key=g_utf8_casefold(name,-1);
+        if(g_hash_table_contains(claimed,key)){
+            g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_EXISTS,"Two items have the same destination name.");goto invalid;
+        }
+        g_hash_table_add(claimed,g_steal_pointer(&key));
+        if(side){
+            g_autofree char *sn=g_file_get_basename(side);
+            g_autofree char *sk=g_utf8_casefold(sn,-1);
+            if(g_hash_table_contains(claimed,sk)){
+                g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_EXISTS,"A destination name conflicts with a companion file.");goto invalid;
+            }
+            g_hash_table_add(claimed,g_steal_pointer(&sk));
+        }
+        for(guint j=0;j<data->files->len;j++){
+            GFile *src=g_ptr_array_index(data->files,j);
+            g_autoptr(GFile) ss=uaem_sidecar_for(src);
+            if((i!=j && g_file_equal(src,target)) || (ss && g_file_equal(ss,target)) ||
+               (side && (g_file_equal(src,side) || (i!=j && ss && g_file_equal(ss,side))))) {
+                g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_EXISTS,"A destination overlaps a selected source; rename in separate steps.");goto invalid;
+            }
+        }
+    }
+    if(!operation_check_file(data->directory,&error))goto invalid;
+    for(guint i=0;i<data->files->len;i++)
+        if(!operation_check_file(g_ptr_array_index(data->files,i),&error))goto invalid;
+    {
+        UndoEntry *undo=undo_entry_new(data->kind);
+        ConflictState conflicts={0};
+        guint done=0;
+        gboolean cancelled=FALSE;
+        gtk_widget_set_visible(GTK_WIDGET(dialog),FALSE);
+        TransferProgress *progress=progress_begin(ctx,move?"Moving named items":"Copying named items");
+        for(guint i=0;i<data->files->len;i++){
+            GFile *src=g_ptr_array_index(data->files,i);
+            g_autoptr(GFile) target=g_file_get_child(data->directory,names[i]);
+            if(g_file_equal(src,target)) {
+                if(move)continue;
+                g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_EXISTS,"Choose a different name for the clone.");break;
+            }
+            TransferResult result=transfer_filtered_target(ctx,src,target,move,
+                "Named transfer conflict",&conflicts,undo,data->filter,&error);
+            if(result==TRANSFER_DONE)done++;
+            else if(result==TRANSFER_CANCELLED){cancelled=TRUE;break;}
+            else if(result==TRANSFER_FAILED)break;
+        }
+        progress_end(progress);
+        remember_undo_entry(ctx,undo);
+        dopen_lister_refresh(data->source_lister);
+        if(data->dest_lister!=data->source_lister)dopen_lister_refresh(data->dest_lister);
+        g_autofree char *message=g_strdup_printf("%u item(s) completed%s%s",done,
+            cancelled?"; cancelled":error?"; stopped":"",error?error->message:"");
+        if(error)alert(ctx,"Named operation stopped",message);
+        else dopen_lister_set_status(data->source_lister,message);
+    }
+    goto close;
+invalid:
+    alert(ctx,"Check destination names",error?error->message:"Invalid destination.");
+    return;
+close:
+    gtk_window_destroy(GTK_WINDOW(dialog));
+    named_dialog_free(data);
+}
+static void show_named_dialog(DOpenOperationContext *ctx,const char *title,const char *kind)
+{
+    gboolean opposite=g_str_equal(kind,"copyas")||g_str_equal(kind,"moveas");
+    gboolean move=g_str_equal(kind,"rename")||g_str_equal(kind,"moveas");
+    if((opposite && !ensure_other_writable(ctx,title)) ||
+       ((!opposite || move) && !ensure_active_writable(ctx,title)))return;
+    g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(ctx->active);
+    if(!files || !files->len){status(ctx,"Select one or more items first.");return;}
+    DOpenLister *dest=opposite?other_lister(ctx):ctx->active;
+    g_autoptr(GFile) directory=dopen_lister_get_current_dir(dest);
+    if(!directory){status(ctx,"No destination drawer is open.");return;}
+    NamedDialog *data=g_new0(NamedDialog,1);
+    data->ctx=ctx;data->kind=kind;data->source_lister=ctx->active;data->dest_lister=dest;
+    data->directory=g_steal_pointer(&directory);data->files=g_steal_pointer(&files);
+    data->entries=g_ptr_array_new();
+    if(opposite)data->filter=g_strdup(dopen_lister_get_operation_filter(ctx->active));
+    GtkWidget *dialog=gtk_dialog_new_with_buttons(title,ctx->window,
+        GTK_DIALOG_MODAL|GTK_DIALOG_DESTROY_WITH_PARENT,"Cancel",GTK_RESPONSE_CANCEL,"Apply",GTK_RESPONSE_OK,NULL);
+    GtkWidget *area=gtk_dialog_get_content_area(GTK_DIALOG(dialog)),*box=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_widget_set_margin_start(box,12);gtk_widget_set_margin_end(box,12);
+    gtk_widget_set_margin_top(box,12);gtk_widget_set_margin_bottom(box,12);
+    g_autofree char *path=g_file_get_parse_name(data->directory);
+    g_autofree char *desc=g_strdup_printf("Destination: %s%s%s",path,data->filter?" | Filter: ":"",data->filter?data->filter:"");
+    GtkWidget *label=gtk_label_new(desc);
+    gtk_label_set_wrap(GTK_LABEL(label),TRUE);gtk_label_set_xalign(GTK_LABEL(label),0);
+    gtk_box_append(GTK_BOX(box),label);
+    if(data->files->len>1){
+        GtkWidget *hint=gtk_label_new("Batch pattern: {name}, {stem}, {ext} (includes dot), {n}. Preview then edit names individually.");
+        gtk_label_set_wrap(GTK_LABEL(hint),TRUE);gtk_box_append(GTK_BOX(box),hint);
+        GtkWidget *line=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+        data->pattern=gtk_entry_new();gtk_widget_set_hexpand(data->pattern,TRUE);
+        gtk_editable_set_text(GTK_EDITABLE(data->pattern),g_str_equal(kind,"clone")?"{stem} copy{ext}":"{name}");
+        GtkWidget *preview=gtk_button_new_with_label("Preview names");
+        g_signal_connect(preview,"clicked",G_CALLBACK(named_pattern_preview),data);
+        gtk_box_append(GTK_BOX(line),data->pattern);gtk_box_append(GTK_BOX(line),preview);gtk_box_append(GTK_BOX(box),line);
+    }
+    GtkWidget *scroll=gtk_scrolled_window_new(),*grid=gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(grid),8);gtk_grid_set_row_spacing(GTK_GRID(grid),6);
+    for(guint i=0;i<data->files->len;i++){
+        g_autofree char *name=g_file_get_basename(g_ptr_array_index(data->files,i));
+        GtkWidget *original=gtk_label_new(name);gtk_label_set_ellipsize(GTK_LABEL(original),PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_max_width_chars(GTK_LABEL(original),35);gtk_label_set_xalign(GTK_LABEL(original),0);
+        GtkWidget *entry=gtk_entry_new();gtk_widget_set_hexpand(entry,TRUE);
+        g_autofree char *initial=g_str_equal(kind,"clone")?expand_name_pattern("{stem} copy{ext}",name,i):g_strdup(name);
+        gtk_editable_set_text(GTK_EDITABLE(entry),initial);
+        gtk_entry_set_activates_default(GTK_ENTRY(entry),TRUE);
+        gtk_grid_attach(GTK_GRID(grid),original,0,i,1,1);gtk_grid_attach(GTK_GRID(grid),entry,1,i,1,1);
+        g_ptr_array_add(data->entries,entry);
+    }
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),grid);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll),MIN(330,42*(int)data->files->len));
+    gtk_widget_set_vexpand(scroll,TRUE);gtk_box_append(GTK_BOX(box),scroll);
+    gtk_box_append(GTK_BOX(area),box);gtk_window_set_default_size(GTK_WINDOW(dialog),620,-1);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog),GTK_RESPONSE_OK);
+    g_signal_connect(dialog,"response",G_CALLBACK(named_dialog_response),data);
+    gtk_window_present(GTK_WINDOW(dialog));
+    GtkWidget *first=g_ptr_array_index(data->entries,0);
+    gtk_widget_grab_focus(first);gtk_editable_select_region(GTK_EDITABLE(first),0,-1);
+}
+
 static void
 show_text_dialog(DOpenOperationContext *ctx,
                  const char *title,
@@ -1862,18 +2226,12 @@ show_text_dialog(DOpenOperationContext *ctx,
     GtkWidget *area;
     TextDialogData *data;
 
-    gboolean opposite = g_strcmp0(kind, "copyas") == 0 || g_strcmp0(kind, "moveas") == 0;
-    if ((opposite && !ensure_other_writable(ctx, title)) ||
-        ((!opposite || g_strcmp0(kind, "moveas") == 0) && !ensure_active_writable(ctx, title)))
+    if(g_str_equal(kind,"rename") || g_str_equal(kind,"copyas") ||
+       g_str_equal(kind,"moveas") || g_str_equal(kind,"clone")) {
+        show_named_dialog(ctx,title,kind);
         return;
-
-    if (g_strcmp0(kind, "rename") == 0 || opposite || g_strcmp0(kind, "clone") == 0) {
-        g_autoptr(GPtrArray) selected = dopen_lister_get_selected_files(ctx->active);
-        if (selected == NULL || selected->len != 1) {
-            status(ctx, "Select exactly one item to rename.");
-            return;
-        }
     }
+    if(!ensure_active_writable(ctx,title))return;
 
     dialog = gtk_dialog_new_with_buttons(title,
                                          ctx->window,
@@ -2145,6 +2503,7 @@ trash_one(GFile *file, GError **error)
 {
     g_autoptr(GError) first_error = NULL;
 
+    if(!operation_check_file(file,error))return FALSE;
     if (g_file_trash(file, NULL, &first_error))
         return TRUE;
 
@@ -2334,6 +2693,30 @@ confirm_cloud_delete(DOpenOperationContext *ctx, GPtrArray *selected)
     g_object_unref(dialog);
 }
 
+typedef struct {
+    DOpenOperationContext *ctx;
+    DOpenLister *source;
+    GPtrArray *files;
+    GtkWidget *skip;
+} TrashConfirmation;
+static gboolean confirm_local_trash = TRUE;
+
+static void
+local_trash_response(GtkDialog *dialog, int response, gpointer user_data)
+{
+    TrashConfirmation *data = user_data;
+    if (response == GTK_RESPONSE_OK) {
+        confirm_local_trash = !gtk_check_button_get_active(GTK_CHECK_BUTTON(data->skip));
+        if (!dopen_lister_is_read_only(data->source))
+            transfer_files_to_trash(data->ctx, data->source,
+                data->source == data->ctx->source ? data->ctx->destination : data->ctx->source,
+                data->files);
+    }
+    gtk_window_destroy(GTK_WINDOW(dialog));
+    g_ptr_array_unref(data->files);
+    g_free(data);
+}
+
 static void
 do_trash(DOpenOperationContext *ctx)
 {
@@ -2351,6 +2734,23 @@ do_trash(DOpenOperationContext *ctx)
         return;
     }
 
+    if (confirm_local_trash) {
+        GtkWidget *dialog = gtk_dialog_new_with_buttons("Move to recoverable Trash?", ctx->window,
+            GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+            "Cancel", GTK_RESPONSE_CANCEL, "Move to Trash", GTK_RESPONSE_OK, NULL);
+        g_autofree char *detail = g_strdup_printf("Move %u selected item(s) from %s to Trash?", selected->len,
+            dopen_lister_get_title(ctx->active));
+        GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+        gtk_box_append(GTK_BOX(area), gtk_label_new(detail));
+        TrashConfirmation *data = g_new0(TrashConfirmation, 1);
+        data->ctx = ctx; data->source = ctx->active; data->files = g_ptr_array_ref(selected);
+        data->skip = gtk_check_button_new_with_label("Do not ask again during this session");
+        gtk_box_append(GTK_BOX(area), data->skip);
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+        g_signal_connect(dialog, "response", G_CALLBACK(local_trash_response), data);
+        gtk_window_present(GTK_WINDOW(dialog));
+        return;
+    }
     transfer_files_to_trash(ctx,
                             ctx->active,
                             other_lister(ctx),
@@ -2390,11 +2790,51 @@ signature_still_matches(GFile *file,
     return TRUE;
 }
 
+/* GVFS is not always present (e.g. a minimal elementary session). Only
+ * restore a uniquely identified central Trash item; never guess between
+ * duplicate deletion records or overwrite an occupied original. */
+static gboolean undo_central_trash(GFile *original,const char *path,GError **error)
+{
+    g_autofree char *files=g_build_filename(g_get_user_data_dir(),"Trash","files",NULL);
+    g_autofree char *info=g_build_filename(g_get_user_data_dir(),"Trash","info",NULL);
+    g_autoptr(GDir) dir=g_dir_open(info,0,error);
+    if(!dir)return FALSE;
+    g_autoptr(GFile) candidate=NULL, record=NULL;
+    const char *name;
+    while((name=g_dir_read_name(dir))){
+        if(!g_str_has_suffix(name,".trashinfo") || strlen(name)<=10)continue;
+        g_autofree char *metadata=g_build_filename(info,name,NULL);
+        struct stat st;
+        if(lstat(metadata,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size>65536)continue;
+        g_autoptr(GKeyFile) key=g_key_file_new();
+        if(!g_key_file_load_from_file(key,metadata,G_KEY_FILE_NONE,NULL))continue;
+        g_autofree char *escaped=g_key_file_get_string(key,"Trash Info","Path",NULL);
+        g_autofree char *decoded=escaped?g_uri_unescape_string(escaped,NULL):NULL;
+        if(g_strcmp0(decoded,path)!=0)continue;
+        g_autofree char *base=g_strndup(name,strlen(name)-10);
+        g_autofree char *payload=g_build_filename(files,base,NULL);
+        if(lstat(payload,&st)!=0)continue;
+        if(candidate){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_EXISTS,
+            "Multiple Trash records match. Restore the intended item manually from Linux Trash.");return FALSE;}
+        candidate=g_file_new_for_path(payload);record=g_file_new_for_path(metadata);
+    }
+    if(!candidate){g_set_error(error,G_IO_ERROR,G_IO_ERROR_NOT_FOUND,
+        "No unique recoverable item in %s. Open Linux Trash to restore it manually.",files);return FALSE;}
+    gboolean preserve=FALSE;
+    if(!move_tree_to(candidate,original,&preserve,error))return FALSE;
+    if(!g_file_delete(record,NULL,error)){
+        if(error && *error)g_prefix_error(error,"Original restored; could not remove Trash metadata: ");
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static gboolean
 undo_action_execute(UndoAction *action, GError **error)
 {
     g_autoptr(GFile) file = g_file_new_for_path(action->path);
 
+    if (!operation_check_file(file,error))return FALSE;
     switch (action->type) {
     case UNDO_RESTORE_TRASH: {
         g_autoptr(GFile) trashed = NULL;
@@ -2407,17 +2847,9 @@ undo_action_execute(UndoAction *action, GError **error)
                         action->path);
             return FALSE;
         }
-        trashed = find_trashed_file_for_original_path(action->path, error);
-        if (trashed == NULL) {
-            if (error != NULL && *error == NULL) {
-                g_set_error(error,
-                            G_IO_ERROR,
-                            G_IO_ERROR_NOT_FOUND,
-                            "The Trash item for '%s' could not be found.",
-                            action->path);
-            }
-            return FALSE;
-        }
+        g_autoptr(GError) lookup_error=NULL;
+        trashed = find_trashed_file_for_original_path(action->path, &lookup_error);
+        if (!trashed) return undo_central_trash(file,action->path,error);
         return move_tree_to(trashed,
                             file,
                             &preserve_destination,
@@ -2447,6 +2879,11 @@ undo_action_execute(UndoAction *action, GError **error)
                             &destination_must_be_preserved,
                             error);
     }
+    case UNDO_REMOVE_EMPTY_DIR:
+        if (!operation_check_file(file,error)) return FALSE;
+        if (!g_file_query_exists(file,NULL)) return TRUE;
+        /* Non-empty means user data was added or a previous undo failed. */
+        return g_file_delete(file,NULL,error);
     case UNDO_DELETE_CREATED:
         if (!g_file_query_exists(file, NULL))
             return TRUE;
@@ -3190,6 +3627,7 @@ write_amiga_protection(GFile *file,
     gboolean change_unix_mode = FALSE;
     GFileType file_type;
 
+    if(!operation_check_file(file,error))return FALSE;
     if (native_amiga_metadata(file)) {
         unsigned char bits = 0;
         for (guint i = 0; i < 8; i++)
@@ -3400,6 +3838,10 @@ do_protect(DOpenOperationContext *ctx)
         return;
     }
 
+    g_autoptr(GError) filter_error=NULL;
+    g_autoptr(GPtrArray) work=filtered_workset(selected,dopen_lister_get_operation_filter(ctx->active),&filter_error);
+    if(!work || !work->len){status(ctx,filter_error?filter_error->message:"No items match the operation filter.");return;}
+    g_ptr_array_unref(g_steal_pointer(&selected));selected=g_steal_pointer(&work);
     read_amiga_protection(g_ptr_array_index(selected, 0),
                           flags,
                           &timestamp,
@@ -4080,9 +4522,23 @@ archive_command_with_password(DOpenOperationContext *ctx,
     g_autofree char *unzip = NULL;
     g_autofree char *tar = NULL;
 
+    g_autoptr(GError) mount_error=NULL;
+    if(!operation_check_file(archive_file,&mount_error)){alert(ctx,"Archive unavailable",mount_error->message);return FALSE;}
     if (archive_path == NULL) {
         status(ctx, "Archive operations require local files.");
         return FALSE;
+    }
+
+    /* Python tarfile handles both compression and TAR, with bounded, no-link extraction. */
+    if (dopen_safe_tar_name(archive_path)) {
+        g_autofree char *python = g_find_program_in_path("python3");
+        if (!python || (password && *password)) {
+            alert(ctx, "TAR support unavailable", "Compound TAR archives require Python 3 and cannot use archive passwords.");
+            return FALSE;
+        }
+
+        char *argv[] = {python, "-c", (char *)dopen_tar_script, archive_path, (char *)(destination ? destination : ""), (char *)action, NULL};
+        return run_sync(ctx, NULL, argv, "TAR operation failed", output);
     }
 
     if (dopen_is_lha_file(archive_file)) {
@@ -5886,6 +6342,10 @@ typedef struct {
     GtkWidget *entry;
     GtkWidget *recursive;
     gboolean content;
+    GFile *root;
+    GPtrArray *selected;
+    char *filter;
+    gboolean show_hidden;
 } SearchDialogData;
 
 typedef struct {
@@ -5917,15 +6377,9 @@ search_result_row_activated(GtkListBox *box,
 }
 
 static gboolean
-name_matches(const char *name, const char *needle_folded)
-{
-    g_autofree char *folded = name ? g_utf8_casefold(name, -1) : NULL;
-    return folded != NULL && g_pattern_match_simple(needle_folded, folded);
-}
-
-static gboolean
 content_matches(GFile *file, const char *needle)
 {
+    if(!operation_check_file(file,NULL))return FALSE;
     g_autoptr(GFileInputStream) input = g_file_read(file, NULL, NULL);
     if (!input) return FALSE;
     /* Stream with overlap, including binary files; never load whole files. */
@@ -5950,6 +6404,7 @@ content_matches(GFile *file, const char *needle)
 static void
 search_directory_recursive(GFile *directory,
                            const char *needle_folded,
+                           GRegex *name_pattern,GRegex *filter,
                            gboolean recursive,
                            gboolean content,
                            gboolean show_hidden,
@@ -5959,6 +6414,7 @@ search_directory_recursive(GFile *directory,
 {
     g_autoptr(GFileEnumerator) enumerator = NULL;
 
+    if (!operation_check_file(directory,error))return;
     if (matches->len >= limit)
         return;
 
@@ -5993,14 +6449,15 @@ search_directory_recursive(GFile *directory,
         type = g_file_info_get_file_type(info);
         child = g_file_get_child(directory, name);
 
-        if (content ? (type == G_FILE_TYPE_REGULAR && content_matches(child, needle_folded))
-                    : name_matches(name, needle_folded))
+        if (dopen_pattern_matches(filter,name) &&
+            (content ? (type == G_FILE_TYPE_REGULAR && content_matches(child, needle_folded))
+                     : dopen_pattern_matches(name_pattern,name)))
             g_ptr_array_add(matches, g_object_ref(child));
         if (matches->len >= limit)
             break;
 
         if (recursive && type == G_FILE_TYPE_DIRECTORY)
-            search_directory_recursive(child, needle_folded, TRUE, content, show_hidden,
+            search_directory_recursive(child, needle_folded,name_pattern,filter,TRUE, content, show_hidden,
                                        matches, limit, error);
         if (error != NULL && *error != NULL)
             break;
@@ -6101,7 +6558,7 @@ search_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
         const char *query = gtk_editable_get_text(GTK_EDITABLE(data->entry));
         gboolean recursive = gtk_check_button_get_active(
             GTK_CHECK_BUTTON(data->recursive));
-        g_autoptr(GFile) root = dopen_lister_get_current_dir(ctx->active);
+        GFile *root = data->root;
         g_autoptr(GPtrArray) matches = g_ptr_array_new_with_free_func(g_object_unref);
         g_autoptr(GError) error = NULL;
         g_autofree char *needle = NULL;
@@ -6110,9 +6567,21 @@ search_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
             status(ctx, "Enter part of a file or drawer name to search for.");
         } else {
             needle = g_utf8_casefold(query, -1);
-            search_directory_recursive(root, needle, recursive, data->content,
-                                       dopen_lister_get_show_hidden(ctx->active),
-                                       matches, 5000, &error);
+            g_autoptr(GRegex) pattern=data->content?NULL:dopen_pattern_compile(query,&error);
+            g_autoptr(GRegex) filter=error?NULL:dopen_pattern_compile(data->filter,&error);
+            if(!error && !data->selected->len)
+                search_directory_recursive(root,needle,pattern,filter,recursive,data->content,data->show_hidden,matches,5000,&error);
+            for(guint i=0;!error && i<data->selected->len && matches->len<5000;i++){
+                GFile *file=g_ptr_array_index(data->selected,i);
+                if(!operation_check_file(file,&error))break;
+                g_autofree char *name=g_file_get_basename(file);
+                GFileType type=g_file_query_file_type(file,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL);
+                if(dopen_pattern_matches(filter,name) &&
+                    (data->content?(type==G_FILE_TYPE_REGULAR && content_matches(file,needle)):dopen_pattern_matches(pattern,name)))
+                    g_ptr_array_add(matches,g_object_ref(file));
+                if(type==G_FILE_TYPE_DIRECTORY && recursive)
+                    search_directory_recursive(file,needle,pattern,filter,TRUE,data->content,data->show_hidden,matches,5000,&error);
+            }
             if (error != NULL) {
                 alert(ctx, "Search stopped", error->message);
             } else {
@@ -6127,6 +6596,9 @@ search_dialog_response(GtkDialog *dialog, int response, gpointer user_data)
     }
 
     gtk_window_destroy(GTK_WINDOW(dialog));
+    g_clear_object(&data->root);
+    g_ptr_array_unref(data->selected);
+    g_free(data->filter);
     g_free(data);
 }
 
@@ -6142,8 +6614,8 @@ do_search(DOpenOperationContext *ctx, gboolean content)
         NULL);
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    GtkWidget *label = gtk_label_new(content ? "File contents contain (ASCII case insensitive):" : "Name wildcard (* and ?):");
-    GtkWidget *entry = gtk_search_entry_new();
+    GtkWidget *label = gtk_label_new(content ? "File contents contain (ASCII case insensitive):" : "Name pattern (#?, *, ?, (a|b)):");
+    GtkWidget *entry = gtk_entry_new();
     GtkWidget *recursive = gtk_check_button_new_with_label("Search subdrawers");
     SearchDialogData *data = g_new0(SearchDialogData, 1);
 
@@ -6163,6 +6635,12 @@ do_search(DOpenOperationContext *ctx, gboolean content)
     data->entry = entry;
     data->recursive = recursive;
     data->content = content;
+    data->root=dopen_lister_get_current_dir(ctx->active);
+    data->selected=dopen_lister_get_selected_files(ctx->active);
+    data->filter=g_strdup(dopen_lister_get_operation_filter(ctx->active));
+    data->show_hidden=dopen_lister_get_show_hidden(ctx->active);
+    g_autofree char *scope=g_strdup_printf("%s%s%s",data->selected->len?"Search selected items":"Search current drawer",data->filter?" | Operation filter: ":"",data->filter?data->filter:"");
+    gtk_box_append(GTK_BOX(box),gtk_label_new(scope));
     g_signal_connect(dialog, "response",
                      G_CALLBACK(search_dialog_response), data);
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
@@ -6184,7 +6662,7 @@ typedef struct {
 static gboolean compat_tree_size(GFile *file,guint depth,guint64 *size,GError **error)
 {
     if(depth>128){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"Directory nesting exceeds the safety limit");return FALSE;}
-    if(!dopen_pfs3_check_file(file,error))return FALSE;
+    if(!operation_check_file(file,error))return FALSE;
     g_autoptr(GFileInfo) info=g_file_query_info(file,"standard::type,standard::size",G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,error);
     if(!info)return FALSE;
     GFileType type=g_file_info_get_file_type(info);
@@ -6207,10 +6685,23 @@ static void compat_sizes(DOpenOperationContext *ctx,gboolean check_fit)
     g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(ctx->active);
     g_autoptr(GError) error=NULL;
     if(!files || !files->len){status(ctx,"Select one or more files or drawers.");return;}
+    const char *filter=dopen_lister_get_operation_filter(ctx->active);
     guint64 total=0;
     for(guint i=0;i<files->len;i++){
         GFile *file=g_ptr_array_index(files,i);guint64 size=0;
-        if(!compat_tree_size(file,0,&size,&error)||G_MAXUINT64-total<size){
+        gboolean ok=TRUE;
+        if(filter && *filter){
+            g_autoptr(GRegex) regex=dopen_pattern_compile(filter,&error);
+            g_autoptr(GPtrArray) work=g_ptr_array_new_with_free_func(g_object_unref);
+            ok=regex && collect_matching(file,regex,work,0,&error);
+            for(guint j=0;ok && j<work->len;j++){
+                GFile *leaf=g_ptr_array_index(work,j);
+                ok=compat_tree_size(leaf,0,&size,&error);
+                g_autoptr(GFile) side=uaem_sidecar_for(leaf);
+                if(ok && side && g_file_query_exists(side,NULL))ok=compat_tree_size(side,0,&size,&error);
+            }
+        }else ok=compat_tree_size(file,0,&size,&error);
+        if(!ok||G_MAXUINT64-total<size){
             alert(ctx,"Size calculation stopped",error?error->message:"Size sum overflow");return;
         }
         total+=size;
@@ -6222,7 +6713,7 @@ static void compat_sizes(DOpenOperationContext *ctx,gboolean check_fit)
     DOpenLister *other=ctx->active==ctx->source?ctx->destination:ctx->source;
     if(dopen_lister_is_read_only(other)){alert(ctx,"Check Fit","Destination is read-only.");return;}
     g_autoptr(GFile) dest=dopen_lister_get_current_dir(other);
-    if(!dopen_pfs3_check_file(dest,&error)){alert(ctx,"Check Fit",error->message);return;}
+    if(!operation_check_file(dest,&error)){alert(ctx,"Check Fit",error->message);return;}
     g_autoptr(GFileInfo) fs=g_file_query_filesystem_info(dest,G_FILE_ATTRIBUTE_FILESYSTEM_FREE,NULL,&error);
     if(!fs || !g_file_info_has_attribute(fs,G_FILE_ATTRIBUTE_FILESYSTEM_FREE)){alert(ctx,"Check Fit","Destination free space is unavailable.");return;}
     guint64 free_bytes=g_file_info_get_attribute_uint64(fs,G_FILE_ATTRIBUTE_FILESYSTEM_FREE);
@@ -6240,13 +6731,16 @@ compat_request_response(GtkDialog *dialog, int response, gpointer user_data)
     guint done = 0;
     if (response == GTK_RESPONSE_OK) {
         const char *text = gtk_editable_get_text(GTK_EDITABLE(data->entry));
-        if(g_str_equal(data->kind,"select") || g_str_equal(data->kind,"filter")) {
-            dopen_lister_select_pattern(ctx->active,text,g_str_equal(data->kind,"filter"));
+        if(g_str_equal(data->kind,"select") || g_str_equal(data->kind,"filter") || g_str_equal(data->kind,"displayfilter")) {
+            g_autoptr(GRegex) compiled=dopen_pattern_compile(text,&error);
+            if(error){alert(ctx,"Invalid pattern",error->message);return;}
+            if(g_str_equal(data->kind,"filter"))dopen_lister_set_operation_filter(ctx->active,text);
+            else dopen_lister_select_pattern(ctx->active,text,g_str_equal(data->kind,"displayfilter"));
             goto finished;
         }
         for (guint i = 0; i < data->files->len; i++) {
             GFile *file = g_ptr_array_index(data->files, i);
-            if(!dopen_pfs3_check_file(file,&error))break;
+            if(!operation_check_file(file,&error))break;
             g_autofree char *path = g_file_get_path(file);
             if (path == NULL) {
                 g_set_error_literal(&error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "This command requires a local file.");
@@ -6291,7 +6785,7 @@ compat_request_response(GtkDialog *dialog, int response, gpointer user_data)
                             g_autofree char *icon_name=g_strconcat(name,".info",NULL);
                             g_autoptr(GFile) target=g_file_get_child(parent,icon_name);
                             g_autoptr(GFile) source=g_file_new_for_path(text);
-                            if(dopen_pfs3_check_file(target,&error))g_file_copy(source,target,G_FILE_COPY_NONE,NULL,NULL,NULL,&error);
+                            if(operation_check_file(target,&error))g_file_copy(source,target,G_FILE_COPY_NONE,NULL,NULL,NULL,&error);
                         }
                     }
                 }
@@ -6341,23 +6835,38 @@ compat_request(DOpenOperationContext *ctx, const char *kind)
 {
     g_autoptr(GPtrArray) files = dopen_lister_get_selected_files(ctx->active);
     gboolean metadata = g_str_equal(kind, "comment") || g_str_equal(kind, "datestamp") || g_str_equal(kind,"addicon");
-    gboolean pattern=g_str_equal(kind,"select") || g_str_equal(kind,"filter");
+    gboolean pattern=g_str_equal(kind,"select") || g_str_equal(kind,"filter") || g_str_equal(kind,"displayfilter");
     if (!pattern && (!files || files->len == 0 || (!metadata && files->len != 1))) {
         status(ctx, metadata ? "Select one or more items." : "Select exactly one local executable or script.");
         return;
     }
     if (metadata && !ensure_active_writable(ctx, kind)) return;
+    if (g_str_equal(kind,"comment") || g_str_equal(kind,"datestamp")){
+        g_autoptr(GError) err=NULL;
+        g_autoptr(GPtrArray) work=filtered_workset(files,dopen_lister_get_operation_filter(ctx->active),&err);
+        if(!work || !work->len){status(ctx,err?err->message:"No items match the operation filter.");return;}
+        g_ptr_array_unref(g_steal_pointer(&files));files=g_steal_pointer(&work);
+    }
     GtkWidget *dialog = gtk_dialog_new_with_buttons(kind, ctx->window,
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "Cancel", GTK_RESPONSE_CANCEL,
         "Apply", GTK_RESPONSE_OK, NULL);
     GtkWidget *entry = gtk_entry_new();
-    GtkWidget *label = gtk_label_new(pattern ? "Filename pattern (* and ?; blank clears filter):" : g_str_equal(kind, "comment") ? "Amiga comment (blank clears):" :
+    GtkWidget *label = gtk_label_new(pattern ? (g_str_equal(kind,"filter") ?
+        "Operation filter: matching files in selected drawers (Copy/Move, Hunt/Search, Protect, DateStamp, Comment, Sizes). Blank clears. #?, *, ?, (a|b)." :
+        g_str_equal(kind,"displayfilter") ? "Display filter only (drawers remain visible). Blank clears. #?, *, ?, (a|b)." :
+        "Select files by pattern: #?, *, ?, (a|b).") : g_str_equal(kind, "comment") ? "Amiga comment (blank clears):" :
         g_str_equal(kind,"addicon") ? "Absolute path to a compatible Workbench .info template (existing icons are never replaced):" :
         g_str_equal(kind, "datestamp") ? "ISO date/time (blank uses now):" :
         g_str_equal(kind, "execute") ? "Shell script arguments (quoted arguments supported):" : "Executable arguments (quoted arguments supported):");
     GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_box_append(GTK_BOX(area), label);
+    gtk_label_set_wrap(GTK_LABEL(label),TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(dialog),520,-1);
     gtk_box_append(GTK_BOX(area), entry);
+    if(g_str_equal(kind,"filter")){
+        const char *old=dopen_lister_get_operation_filter(ctx->active);
+        gtk_editable_set_text(GTK_EDITABLE(entry),old?old:"");
+    }
     CompatRequest *data = g_new0(CompatRequest, 1);
     data->ctx = ctx; data->entry = entry; data->kind = g_strdup(kind); data->files = g_steal_pointer(&files);
     g_signal_connect(dialog, "response", G_CALLBACK(compat_request_response), data);
@@ -6425,6 +6934,13 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
 {
     if (command == NULL || ctx == NULL || ctx->active == NULL)
         return;
+    g_autoptr(GFile) active_dir=dopen_lister_get_current_dir(ctx->active);
+    g_autoptr(GError) mount_error=NULL;
+    if(active_dir && operation_is_cloud(active_dir) && !operation_check_file(active_dir,&mount_error)){
+        dopen_lister_refresh(ctx->active);
+        status(ctx,mount_error->message);
+        return;
+    }
 
     if (g_str_equal(command, "copy"))
         do_copy_move(ctx, FALSE);
@@ -6432,7 +6948,7 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         do_copy_move(ctx, TRUE);
     else if (g_str_equal(command,"checkfit") || g_str_equal(command,"getsizes"))
         compat_sizes(ctx,g_str_equal(command,"checkfit"));
-    else if (g_str_equal(command,"select") || g_str_equal(command,"filter"))
+    else if (g_str_equal(command,"select") || g_str_equal(command,"filter") || g_str_equal(command,"displayfilter"))
         compat_request(ctx,command);
     else if (g_str_equal(command, "copyas") || g_str_equal(command, "moveas") || g_str_equal(command, "clone"))
         show_text_dialog(ctx, "Destination name", command);
@@ -6445,7 +6961,7 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
     else if (g_str_equal(command, "openopposite"))
         do_open_opposite(ctx);
     else if (g_str_equal(command, "rename"))
-        show_text_dialog(ctx, "Rename selected item", "rename");
+        show_text_dialog(ctx, "Rename selected items", "rename");
     else if (g_str_equal(command, "delete"))
         do_trash(ctx);
     else if (g_str_equal(command, "undo"))
@@ -6475,7 +6991,7 @@ dopen_operation_run(const char *command, DOpenOperationContext *ctx)
         if(!player || !files || files->len!=1){status(ctx,"Loop Play requires ffplay (FFmpeg) and one selected media file.");return;}
         GFile *file=g_ptr_array_index(files,0);
         g_autofree char *path=g_file_get_path(file);g_autoptr(GError) error=NULL;
-        if(!path || !dopen_pfs3_check_file(file,&error)){status(ctx,"Media file unavailable.");return;}
+        if(!path || !operation_check_file(file,&error)){status(ctx,"Media file unavailable.");return;}
         char *argv[]={player,"-loop","0",path,NULL};
         if(!g_spawn_async(NULL,argv,NULL,0,NULL,NULL,NULL,&error))alert(ctx,"Loop Play",error->message);
     } else if (g_str_equal(command, "show") || g_str_equal(command, "play")) {

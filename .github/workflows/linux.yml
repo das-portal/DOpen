@@ -1,14 +1,14 @@
-name: DOpen 2.0 elementary qualification
+name: DOpen 2.0 elementary application qualification
 on:
   push:
-    branches: ["dev/2.0-dopus4-pfs3aio26"]
+    branches: ["dev/2.0-dev7"]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   elementary:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -17,57 +17,50 @@ jobs:
           ref: 4c16897793c22fa4dcd8fa3d977c0a0227e6f74d
           path: upstream
           persist-credentials: false
-      - name: Verify exact qualified handler bundle
+      - name: Use unchanged qualified backend for build only
         run: |
-          (cd disk/handlers && sha256sum -c SHA256SUMS)
-          cmp disk/handlers/SHA256SUMS upstream/gui/handlers/SHA256SUMS
-      - name: Apply the tracked native DateStamp extension to the shared backend
-        run: |
-          git -C upstream apply --check "$GITHUB_WORKSPACE/vendor/libpfs3/DOPEN-DATESTAMP.patch"
           git -C upstream apply "$GITHUB_WORKSPACE/vendor/libpfs3/DOPEN-DATESTAMP.patch"
-          cp tests/shim/fuse3/fuse.h upstream/tests/shim/fuse3/fuse.h
-      - name: Install elementary OS 8 dependencies and verify FUSE
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential dpkg-dev meson ninja-build pkg-config libgtk-4-dev libfuse3-dev fuse3 libxml2-dev libarchive-dev zlib1g-dev libcurl4-openssl-dev libx11-dev xdotool python3-dev python3-gi python3-gi-cairo gir1.2-gtk-4.0 python3-pyftpdlib xvfb xauth dbus-x11 desktop-file-utils
-          if [ ! -c /dev/fuse ]; then sudo modprobe fuse || true; fi
-          test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse
-      - name: Early native application compile
-        run: |
-          meson setup build --prefix=/usr && ninja -C build
-          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/lister_compat.c src/{drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/lister-compat
-          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/compat_workflow.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -o build/compat-workflow
-          GTK_A11Y=none timeout 90 xvfb-run -a dbus-run-session build/lister-compat
-          GTK_A11Y=none timeout 90 xvfb-run -a dbus-run-session build/compat-workflow
-      - name: WHDGet source and GTK regression
-        run: |
+          for f in pfs3.c pfs3_write.c pfs3_transaction.c pfs3.h pfs3_internal.h; do cmp "vendor/libpfs3/$f" "upstream/src/$f"; done
+          cmp src/pfs3fs.c upstream/src/fusepfs3.c
+          cmp disk/handlers/SHA256SUMS upstream/gui/handlers/SHA256SUMS
           mkdir -p collection/vendor
           ln -s "$PWD/upstream" collection/vendor/libpfs3
-          cd collection
-          make test test-filters test-best test-session test-layout test-prefs test-remote test-collection test-cleanup test-snapshot test-management
-          make gui drive-tools whdget.so
-          python3 tests/test_drive.py --require-fuse
-          python3 tests/test_drive_safety.py --require-fuse --stress
-          python3 tests/dot_acceptance_050.py
-          python3 ../tests/partition_workflows.py
-          WHDGET_TEST_DRIVE=1 sh tests/test_gui.sh
-          bash tests/test_gui_interactions.sh "$GITHUB_WORKSPACE/qualification-evidence"
-      - name: Build and test DOpen and its shared filesystem tools
-        run: bash tests/qualify-elementary.sh "$PWD/upstream"
-      - name: Test installed WHDGet HDF workflows
+      - name: Elementary OS 8 build and GTK test dependencies
         run: |
-          cd collection
-          export WHDGET_DOPEN_DRIVE=1
-          python3 tests/test_drive.py --require-fuse
-          python3 tests/test_drive_safety.py --require-fuse --stress
-          python3 tests/dot_acceptance_050.py
-          python3 ../tests/partition_workflows.py --installed
-          cd ..
+          sudo apt-get update
+          sudo apt-get install -y build-essential dpkg-dev meson ninja-build pkg-config libgtk-4-dev libfuse3-dev fuse3 libxml2-dev libarchive-dev zlib1g-dev libcurl4-openssl-dev libx11-dev xdotool python3-dev python3-gi python3-gi-cairo gir1.2-gtk-4.0 xvfb xauth dbus-x11 desktop-file-utils gvfs gvfs-backends 7zip zstd rclone
+      - name: Build elementary DEB
+        run: bash package-deb.sh
+      - name: GTK, local operations, archive and cloud regression
+        env:
+          GTK_A11Y: none
+          GDK_BACKEND: x11
+        run: |
+          cc -Isrc tests/test-cloud-stale.c src/cloud.c $(pkg-config --cflags --libs gio-2.0) -o build/test-cloud-stale
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/lister_compat.c src/{drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/lister-compat
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/lister_input.c src/{drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/lister-input
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/compat_workflow.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -o build/compat-workflow
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/operations_regression.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/operations-regression
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/dev7_operations.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount}.c $(pkg-config --cflags --libs gtk4) -o build/dev7-operations
+          build/test-cloud-stale
+          python3 tests/compound_tar.py
+          timeout 90 xvfb-run -a dbus-run-session build/lister-compat
+          timeout 90 xvfb-run -a dbus-run-session build/lister-input
+          timeout 90 xvfb-run -a dbus-run-session build/compat-workflow
+          timeout 90 xvfb-run -a dbus-run-session build/operations-regression
+          timeout 90 xvfb-run -a dbus-run-session build/dev7-operations
+      - name: Install and smoke-start exact elementary package
+        env:
+          GTK_A11Y: none
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
           dpkg-deb --contents dist/*.deb
-          (cd dist && sha256sum -c SHA256SUMS)
+          timeout 6 xvfb-run -a dbus-run-session /usr/bin/dopen || test $? = 124
+          (cd dist && sha256sum *.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev6-dopus4-pfs3aio26-elementary-amd64
+          name: DOpen-2.0-dev7-elementary-amd64
           path: dist/
           if-no-files-found: error

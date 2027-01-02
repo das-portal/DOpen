@@ -5,6 +5,7 @@
 
 #include "amiga_bridge.h"
 #include "cloud.h"
+#include "pattern.h"
 #include "pfs3_mount.h"
 
 #include <gio/gio.h>
@@ -78,6 +79,9 @@ struct _DOpenLister {
     char *title;
     gboolean show_hidden;
     char *filter_pattern;
+    char *operation_filter;
+    guint cloud_watch_id;
+    gboolean cloud_lost;
     GFileMonitor *monitor;
     guint refresh_source_id;
     gboolean loading;
@@ -354,6 +358,20 @@ on_directory_changed(GFileMonitor *monitor,
     schedule_refresh(self);
 }
 
+static gboolean lister_cloud_valid(GFile *file)
+{
+    g_autofree char *path=file?g_file_get_path(file):NULL;
+    return !path || dopen_cloud_check_path(path,NULL);
+}
+static gboolean cloud_watch(gpointer opaque)
+{
+    DOpenLister *self=opaque;
+    if(!lister_cloud_valid(self->current_dir) && !self->cloud_lost){
+        self->cloud_lost=TRUE;
+        dopen_lister_load(self);
+    }
+    return G_SOURCE_CONTINUE;
+}
 static void
 update_directory_monitor(DOpenLister *self)
 {
@@ -367,8 +385,11 @@ update_directory_monitor(DOpenLister *self)
         g_source_remove(self->refresh_source_id);
         self->refresh_source_id = 0;
     }
-    if (self->current_dir == NULL)
-        return;
+    if(self->cloud_watch_id){g_source_remove(self->cloud_watch_id);self->cloud_watch_id=0;}
+    self->cloud_lost=FALSE;
+    if (self->current_dir == NULL)return;
+    if(dopen_lister_is_cloud(self))self->cloud_watch_id=g_timeout_add(750,cloud_watch,self);
+    if(!lister_cloud_valid(self->current_dir))return;
 
     self->monitor = g_file_monitor_directory(self->current_dir,
                                              G_FILE_MONITOR_WATCH_MOVES,
@@ -638,6 +659,8 @@ update_summary_status(DOpenLister *self)
         free_size = g_format_size_full(self->free_bytes, G_FORMAT_SIZE_IEC_UNITS);
         g_string_append_printf(summary, " | %s free", free_size);
     }
+    if(self->operation_filter)g_string_append_printf(summary," | Operation filter: %s",self->operation_filter);
+    if(self->filter_pattern)g_string_append_printf(summary," | Display: %s",self->filter_pattern);
     if (self->archive_root != NULL)
         g_string_append(summary, " | copy items out to edit them");
 
@@ -711,6 +734,7 @@ on_list_secondary_pressed(GtkGestureClick *gesture,
     DOpenLister *self = user_data;
     (void)n_press; (void)x; (void)y;
     mark_active(user_data);
+    gtk_widget_grab_focus(self->list_box);
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
@@ -724,6 +748,7 @@ on_primary_pressed(GtkGestureClick *gesture, int count, double x, double y,
     GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
     GtkListBoxRow *row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)y);
     mark_active(self);
+    gtk_widget_grab_focus(self->list_box);
     if (state & GDK_CONTROL_MASK) return;
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     self->paint_active = count == 1 && row != NULL;
@@ -767,7 +792,17 @@ on_primary_released(GtkGestureClick *gesture, int count, double x, double y, gpo
 {
     DOpenLister *self = data;
     (void)gesture; (void)count;
-    if (self->paint_active && self->gesture_directory != NULL &&
+    GtkRoot *root = gtk_widget_get_root(self->root);
+    graphene_point_t local = GRAPHENE_POINT_INIT(x, y), global;
+    GtkWidget *hit = NULL;
+    if (root != NULL && gtk_widget_compute_point(self->list_box, GTK_WIDGET(root), &local, &global))
+        hit = gtk_widget_pick(GTK_WIDGET(root), global.x, global.y, GTK_PICK_DEFAULT);
+    gboolean outside = FALSE;
+    for (GtkWidget *ancestor = hit; ancestor != NULL; ancestor = gtk_widget_get_parent(ancestor)) {
+        DOpenLister *target = g_object_get_data(G_OBJECT(ancestor), "dopen-lister");
+        if (target != NULL) { outside = target != self; break; }
+    }
+    if (outside && self->paint_active && self->gesture_directory != NULL &&
         ABS(x - self->press_x) > 64 && ABS(x - self->press_x) > 2 * ABS(y - self->press_y) &&
         self->opposite_open_func != NULL) {
         GtkListBoxRow *row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)self->press_y);
@@ -778,6 +813,29 @@ on_primary_released(GtkGestureClick *gesture, int count, double x, double y, gpo
         self->opposite_open_func(self, self->gesture_directory, self->opposite_open_data);
     }
     self->paint_active = FALSE;
+    g_clear_object(&self->gesture_directory);
+}
+
+static void on_paint_drag_update(GtkGestureDrag *gesture,double dx,double dy,gpointer opaque)
+{
+    DOpenLister *self=opaque;
+    if(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture)) & GDK_CONTROL_MASK)return;
+    on_primary_motion(NULL,self->press_x+dx,self->press_y+dy,self);
+}
+static void on_paint_drag_end(GtkGestureDrag *gesture,double dx,double dy,gpointer opaque)
+{
+    DOpenLister *self=opaque;
+    (void)gesture;
+    if(self->paint_active){
+        on_primary_motion(NULL,self->press_x+dx,self->press_y+dy,self);
+        on_primary_released(NULL,1,self->press_x+dx,self->press_y+dy,self);
+    }
+}
+static void on_paint_cancel(GtkGesture *gesture,GdkEventSequence *sequence,gpointer opaque)
+{
+    (void)gesture;(void)sequence;
+    DOpenLister *self=opaque;
+    self->paint_active=FALSE;
     g_clear_object(&self->gesture_directory);
 }
 
@@ -1077,6 +1135,7 @@ open_directory_file_internal(DOpenLister *self,
         dopen_lister_set_status(self, "Amiga drive disconnected.");
         return FALSE;
     }
+    if(!lister_cloud_valid(directory)){dopen_lister_set_status(self,"Cloud mount lost — reconnect before opening.");return FALSE;}
     type = g_file_query_file_type(directory, G_FILE_QUERY_INFO_NONE, NULL);
     if (type != G_FILE_TYPE_DIRECTORY) {
         dopen_lister_set_status(self, "That path is not a directory.");
@@ -1189,8 +1248,8 @@ on_row_activated(GtkListBox *box,
     (void)box;
     mark_active(self);
 
-    if (file == NULL)
-        return;
+    if (file == NULL) return;
+    if(!lister_cloud_valid(file)){dopen_lister_load(self);return;}
 
     if (is_directory || is_archive) {
         dopen_lister_open_navigable(self, file);
@@ -1223,6 +1282,7 @@ on_path_activate(GtkEntry *entry, gpointer user_data)
         resolved = dopen_resolve_assign_path(text);
     file = g_file_new_for_commandline_arg(resolved != NULL ? resolved : text);
     open_directory_file_internal(self, file, FALSE);
+    gtk_widget_grab_focus(self->list_box);
 }
 
 static void
@@ -1250,6 +1310,7 @@ dopen_lister_load(DOpenLister *self)
     g_autoptr(GString) icon_manifest = g_string_new(NULL);
     g_autoptr(GHashTable) queued_icons = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     gboolean cloud_directory;
+    g_autoptr(GRegex) display_pattern=dopen_pattern_compile(self->filter_pattern,NULL);
     g_autoptr(GHashTable) selected = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     double scroll = 0;
     gboolean same = self->listed_dir != NULL && self->current_dir != NULL &&
@@ -1293,6 +1354,15 @@ dopen_lister_load(DOpenLister *self)
         self->loading = FALSE;
         return;
     }
+    if(!lister_cloud_valid(self->current_dir)){
+        self->location_read_only=TRUE;
+        self->cloud_lost=TRUE;
+        self->directory_count=self->file_count=0;
+        self->have_free_space=FALSE;
+        dopen_lister_set_status(self,"Cloud mount lost — reconnect before opening.");
+        self->loading=FALSE;return;
+    }
+    self->cloud_lost=FALSE;
     update_location_read_only(self);
     cloud_directory = dopen_lister_is_cloud(self);
 
@@ -1356,10 +1426,8 @@ dopen_lister_load(DOpenLister *self)
              name[0] == '.'))
             continue;
 
-        if (self->filter_pattern && *self->filter_pattern) {
-            g_autofree char *folded = g_utf8_casefold(name,-1);
-            if (!g_pattern_match_simple(self->filter_pattern, folded)) continue;
-        }
+        if (g_file_info_get_file_type(info) != G_FILE_TYPE_DIRECTORY &&
+            display_pattern && !dopen_pattern_matches(display_pattern,name)) continue;
         entry = g_new0(EntryData, 1);
         entry->file = g_file_get_child(self->current_dir, name);
         display_name = g_file_info_get_display_name(info);
@@ -1532,6 +1600,8 @@ dopen_lister_free(gpointer data)
     clear_archive_view(self);
     if (self->typeahead_buffer != NULL)
         g_string_free(self->typeahead_buffer, TRUE);
+    if(self->cloud_watch_id)g_source_remove(self->cloud_watch_id);
+    g_free(self->operation_filter);
     g_free(self->filter_pattern);
     g_free(self->summary_text);
     g_free(self->title);
@@ -1574,6 +1644,7 @@ dopen_lister_new(const char *title,
     self->root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(self->root, "dopen-compact");
     gtk_widget_set_focusable(self->root,TRUE);
+    g_object_set_data(G_OBJECT(self->root), "dopen-lister", self);
     gtk_widget_set_size_request(self->root,-1,170);
     gtk_widget_set_hexpand(self->root, TRUE);
     gtk_widget_set_vexpand(self->root, TRUE);
@@ -1676,6 +1747,7 @@ dopen_lister_new(const char *title,
     gtk_box_append(GTK_BOX(self->root), column_header);
 
     self->list_box = gtk_list_box_new();
+    gtk_widget_set_focusable(self->list_box,TRUE);
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(self->list_box),
                                     GTK_SELECTION_MULTIPLE);
     gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(self->list_box), FALSE);
@@ -1691,7 +1763,9 @@ dopen_lister_new(const char *title,
 
     {
         GtkGesture *primary = gtk_gesture_click_new();
+        GtkGesture *paint_drag=gtk_gesture_drag_new();
         GtkEventController *motion = gtk_event_controller_motion_new();
+        gtk_event_controller_set_propagation_phase(motion, GTK_PHASE_CAPTURE);
         gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(primary), GDK_BUTTON_PRIMARY);
         gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(primary), GTK_PHASE_CAPTURE);
         g_signal_connect(primary, "pressed", G_CALLBACK(on_primary_pressed), self);
@@ -1699,6 +1773,13 @@ dopen_lister_new(const char *title,
         g_signal_connect(motion, "motion", G_CALLBACK(on_primary_motion), self);
         gtk_widget_add_controller(self->list_box, GTK_EVENT_CONTROLLER(primary));
         gtk_widget_add_controller(self->list_box, motion);
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(paint_drag),GDK_BUTTON_PRIMARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(paint_drag),GTK_PHASE_CAPTURE);
+        gtk_widget_add_controller(self->list_box,GTK_EVENT_CONTROLLER(paint_drag));
+        gtk_gesture_group(primary,paint_drag);
+        g_signal_connect(paint_drag,"drag-update",G_CALLBACK(on_paint_drag_update),self);
+        g_signal_connect(paint_drag,"drag-end",G_CALLBACK(on_paint_drag_end),self);
+        g_signal_connect(paint_drag,"cancel",G_CALLBACK(on_paint_cancel),self);
     }
 
     {
@@ -1904,6 +1985,7 @@ dopen_lister_get_selected_files(DOpenLister *lister)
 
     g_return_val_if_fail(lister != NULL, NULL);
     files = g_ptr_array_new_with_free_func(g_object_unref);
+    if(!lister_cloud_valid(lister->current_dir))return files;
     rows = gtk_list_box_get_selected_rows(GTK_LIST_BOX(lister->list_box));
     for (GList *node = rows; node != NULL; node = node->next) {
         GFile *file = g_object_get_data(G_OBJECT(node->data), "ami-file");
@@ -2201,17 +2283,34 @@ void dopen_lister_clear_directory_sizes(DOpenLister *self)
 
 void dopen_lister_select_pattern(DOpenLister *self,const char *pattern,gboolean filter)
 {
-    if (filter) {
+    g_autoptr(GError) error=NULL;
+    g_autoptr(GRegex) regex=dopen_pattern_compile(pattern,&error);
+    if(error){dopen_lister_set_status(self,error->message);return;}
+    if(filter){
         g_free(self->filter_pattern);
-        self->filter_pattern = pattern && *pattern ? g_utf8_casefold(pattern,-1) : NULL;
+        self->filter_pattern=pattern && *pattern?g_strdup(pattern):NULL;
         dopen_lister_refresh(self);return;
     }
-    g_autofree char *folded=g_utf8_casefold(pattern && *pattern ? pattern : "*",-1);
-    for(GtkWidget *row=gtk_widget_get_first_child(self->list_box);row;row=gtk_widget_get_next_sibling(row)) {
+    for(GtkWidget *row=gtk_widget_get_first_child(self->list_box);row;row=gtk_widget_get_next_sibling(row)){
         GFile *file=g_object_get_data(G_OBJECT(row),"ami-file");
         if(!file)continue;
         g_autofree char *name=g_file_get_basename(file);
-        g_autofree char *n=g_utf8_casefold(name,-1);
-        if(g_pattern_match_simple(folded,n))gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),GTK_LIST_BOX_ROW(row));
+        if(dopen_pattern_matches(regex,name))gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),GTK_LIST_BOX_ROW(row));
     }
+}
+void dopen_lister_set_operation_filter(DOpenLister *self,const char *pattern)
+{
+    g_return_if_fail(self!=NULL);
+    g_autoptr(GError) error=NULL;
+    g_autoptr(GRegex) regex=dopen_pattern_compile(pattern,&error);
+    if(error){dopen_lister_set_status(self,error->message);return;}
+    g_free(self->operation_filter);
+    self->operation_filter=pattern && *pattern?g_strdup(pattern):NULL;
+    update_summary_status(self);
+    dopen_lister_set_status(self,self->summary_text);
+}
+
+const char *dopen_lister_get_operation_filter(DOpenLister *self)
+{
+    return self != NULL ? self->operation_filter : NULL;
 }
