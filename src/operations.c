@@ -5084,18 +5084,22 @@ perform_archive_extraction(ExtractDialogData *data,
                 break;
             }
 
+            /* Snapshot primary entries before moving anything. A move also
+             * moves its .uaem companion, so testing companion membership
+             * after a move can misclassify a stale enumerator row as a
+             * separate file and incorrectly report a failed extraction. */
+            g_autoptr(GPtrArray) primary=g_ptr_array_new_with_free_func(g_object_unref);
             for (;;) {
-                g_autoptr(GFileInfo) info = g_file_enumerator_next_file(
-                    enumerator, NULL, &error);
+                g_autoptr(GFileInfo) info=g_file_enumerator_next_file(enumerator,NULL,&error);
+                if(!info)break;
+                g_autoptr(GFile) child=g_file_get_child(temporary_root,g_file_info_get_name(info));
+                if(!uaem_sidecar_has_primary(child))
+                    g_ptr_array_add(primary,g_steal_pointer(&child));
+            }
+            g_file_enumerator_close(enumerator,NULL,NULL);
+            for(guint item=0;!error && item<primary->len;item++) {
+                GFile *child=g_ptr_array_index(primary,item);
                 TransferResult result;
-                g_autoptr(GFile) child = NULL;
-
-                if (info == NULL)
-                    break;
-                child = g_file_get_child(temporary_root,
-                                         g_file_info_get_name(info));
-                if (uaem_sidecar_has_primary(child))
-                    continue;
                 result = transfer_one(ctx,
                                       child,
                                       destination_file,

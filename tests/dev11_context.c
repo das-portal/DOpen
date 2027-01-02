@@ -65,6 +65,7 @@ int main(void)
     put(left,"alpha.txt","alpha");put(left,"beta.txt","beta");drawer(left,"Drawer");
     put(right,"other.txt","other");
     put(root,"archived.txt","archive payload");
+    put(root,"archived.txt.uaem","----rwed 2020-01-02 03:04:05.00 archive comment\n");
     g_autofree char *archive=g_build_filename(left,"Sample.lha",NULL),*member=g_build_filename(root,"archived.txt",NULL);
     const char *args[]={"dopen-lha-helper","create",archive,"store",member,NULL};
     g_autoptr(GSubprocess) process=g_subprocess_newv(args,G_SUBPROCESS_FLAGS_NONE,NULL);
@@ -168,12 +169,15 @@ int main(void)
     p=menu(&s,s.left,"Sample.lha");activate(p,"contextextract");
     dialog=dialog_with("dopen-extract-data");gtk_dialog_response(dialog,GTK_RESPONSE_OK);settle();
     expect(right,"archived.txt","archive payload");
+    expect(right,"archived.txt.uaem","----rwed 2020-01-02 03:04:05.00 archive comment\n");
     p=menu(&s,s.left,"Sample.lha");activate(p,"extractdrawer");
     dialog=dialog_with("dopen-extract-data");gtk_dialog_response(dialog,GTK_RESPONSE_OK);settle();
     expect(left,"Sample/archived.txt","archive payload");
+    expect(left,"Sample/archived.txt.uaem","----rwed 2020-01-02 03:04:05.00 archive comment\n");
     p=menu(&s,s.left,"Sample.lha");activate(p,"contextextracthere");
     dialog=dialog_with("dopen-extract-data");gtk_dialog_response(dialog,GTK_RESPONSE_OK);settle();
     expect(left,"archived.txt","archive payload");
+    expect(left,"archived.txt.uaem","----rwed 2020-01-02 03:04:05.00 archive comment\n");
     p=menu(&s,s.left,"Sample.lha");activate(p,"contextopen");
     g_assert_true(dopen_lister_is_archive_view(s.left));g_assert_true(dopen_lister_is_read_only(s.left));
     p=menu(&s,s.left,NULL);
