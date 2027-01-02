@@ -1,7 +1,7 @@
 name: DOpen 2.0 elementary application qualification
 on:
   push:
-    branches: ["dev/2.0-dev8-drag"]
+    branches: ["dev/2.0-dev9-ui"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,10 +56,14 @@ jobs:
           /usr/bin/python3 -c 'import gi; gi.require_foreign("cairo")'
           dpkg-deb --contents dist/*.deb
           timeout 90 xvfb-run -a -s "-screen 0 1500x900x24" dbus-run-session /usr/bin/python3 tests/dev8_installed_drag.py
+          cc -std=c11 -Wno-deprecated-declarations -Isrc tests/dev9_ui.c src/{lister,drives,cloud,amiga_bridge,pfs3_mount,operations,workspace}.c $(pkg-config --cflags --libs gtk4 gdk-pixbuf-2.0 python3-embed gmodule-2.0) -lm -o build/dev9-ui
+          timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui
+          timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui dark
+          timeout 90 xvfb-run -a -s "-screen 0 1500x1000x24" dbus-run-session build/dev9-ui light
           (cd dist && sha256sum *.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: DOpen-2.0-dev8-elementary-amd64
+          name: DOpen-2.0-dev9-elementary-amd64
           path: dist/
           if-no-files-found: error

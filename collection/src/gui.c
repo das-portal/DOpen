@@ -2097,19 +2097,61 @@ static void menu_add(App *a,GMenu *menu,const char *name,const char *title,MenuC
     g_action_map_add_action(G_ACTION_MAP(a->embedded?(gpointer)a->embedded_actions:(gpointer)a->window),G_ACTION(action));g_object_unref(action);
     char *detailed=g_strconcat(a->embedded?"whdget.":"win.",name,NULL);g_menu_append(menu,title,detailed);g_free(detailed);
 }
+static void sync_dark_mode(GtkSettings *settings,GParamSpec *spec,GtkWidget *root)
+{
+    gboolean dark=FALSE;
+    (void)spec;
+    g_object_get(settings,"gtk-application-prefer-dark-theme",&dark,NULL);
+    if(dark)gtk_widget_add_css_class(root,"dark-mode");
+    else gtk_widget_remove_css_class(root,"dark-mode");
+}
+
 static void activate(GtkApplication *application,gpointer data) {
     App *a=data;
     if(!a->embedded){
         if(a->window){gtk_window_present(a->window);return;}
         a->window=GTK_WINDOW(gtk_application_window_new(application));g_object_add_weak_pointer(G_OBJECT(a->window),(gpointer *)&a->window);gtk_window_set_title(a->window,"WHDGet");gtk_window_set_default_size(a->window,1180,680);
         if(g_getenv("WHDGET_SCREEN")&&g_str_has_prefix(g_getenv("WHDGET_SCREEN"),"1920"))gtk_window_set_default_size(a->window,1500,900);
-        GtkSettings *settings=gtk_settings_get_default();g_object_set(settings,"gtk-application-prefer-dark-theme",FALSE,NULL);
     }
-    GtkCssProvider *css=gtk_css_provider_new();gtk_css_provider_load_from_data(css,
-        ".whd-scope .dashboard grid button {min-height:20px;padding:1px 5px;}.whd-scope .dashboard {background:#f3f6fb;border-bottom:1px solid #dbe2ec;}.whd-scope .metric {background:#fff;border:1px solid #dce3ed;border-radius:8px;padding:3px 5px;}.whd-scope .metric:hover {background:#e9f1fc;}.whd-scope .metric.suggested-action {background:#dcecff;border-color:#6c99d3;}.whd-scope .metric-value {font-size:15px;font-weight:700;color:#234a72;}.whd-scope .metric-note {font-size:11px;color:#596576;}.whd-scope .catalogue-cell {font-size:12px;font-weight:600;}.whd-scope columnview.whd-table row {min-height:20px;padding:0;}.whd-scope columnview.whd-table row cell {padding:0 3px;}.whd-scope columnview.whd-table row:nth-child(even) {background-color:alpha(#b8c9de,0.10);}.whd-scope columnview.whd-table row:selected, .whd-scope columnview.whd-table row:nth-child(even):selected {background-color:@theme_selected_bg_color;color:@theme_selected_fg_color;}.whd-scope columnview.whd-table row:selected .catalogue-cell {color:@theme_selected_fg_color;}.whd-scope columnview.whd-table.comfortable row {min-height:34px;}.whd-scope columnview.whd-table.comfortable row cell {padding:4px 5px;}.whd-scope columnview.whd-table.comfortable .catalogue-cell {font-size:14px;}.whd-scope .whd-sidebar {background: #f3f5f8; border-right: 1px solid #d8dfe7;}.whd-scope .whd-bar {background:#f8fafc; border-bottom: 1px solid #d8dfe7;}.whd-scope .current {color:#137348;font-weight:600;}.whd-scope .missing {color:#a13b40;}.whd-scope .warning {color:#8a5200;}.whd-scope .whd-footer {border-top:1px solid #d8dfe7;}.whd-scope checkbutton.exclusion > check { min-width:0; min-height:0; padding:0; margin:0; border:0; box-shadow:none; background:transparent; -gtk-icon-size:0; opacity:0; }.whd-scope .filter-indicator { border:1px solid #b9bec5; border-radius:3px; background:#fff; color:#777; font-weight:bold; }.whd-scope .filter-indicator.excluded { border-color:#be3e40; background:#be3e40; color:#fff; } ",-1);
+    GtkCssProvider *css=gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css,
+        ".whd-scope .dashboard grid button {min-height:20px;padding:1px 5px;}"
+        ".whd-scope .dashboard {background-color:@theme_bg_color;color:@theme_fg_color;border-bottom:1px solid mix(@theme_bg_color,@theme_fg_color,0.18);}"
+        ".whd-scope .metric {background-image:none;background-color:@theme_base_color;color:@theme_text_color;border:1px solid mix(@theme_bg_color,@theme_fg_color,0.22);border-radius:8px;padding:3px 5px;}"
+        ".whd-scope .metric:hover {background-color:mix(@theme_base_color,@theme_selected_bg_color,0.16);}"
+        ".whd-scope .metric.suggested-action {background-color:mix(@theme_base_color,@theme_selected_bg_color,0.22);border-color:@theme_selected_bg_color;}"
+        ".whd-scope .metric-value {font-size:15px;font-weight:700;color:@theme_text_color;}"
+        ".whd-scope .metric-note {font-size:11px;color:@theme_text_color;}"
+        ".whd-scope .catalogue-cell {font-size:12px;font-weight:600;}"
+        ".whd-scope columnview.whd-table row {min-height:20px;padding:0;}"
+        ".whd-scope columnview.whd-table row cell {padding:0 3px;}"
+        ".whd-scope columnview.whd-table row:nth-child(even) {background-color:alpha(@theme_fg_color,0.05);}"
+        ".whd-scope columnview.whd-table row:selected, .whd-scope columnview.whd-table row:nth-child(even):selected {background-color:@theme_selected_bg_color;color:@theme_selected_fg_color;}"
+        ".whd-scope columnview.whd-table row:selected .catalogue-cell {color:@theme_selected_fg_color;}"
+        ".whd-scope columnview.whd-table.comfortable row {min-height:34px;}"
+        ".whd-scope columnview.whd-table.comfortable row cell {padding:4px 5px;}"
+        ".whd-scope columnview.whd-table.comfortable .catalogue-cell {font-size:14px;}"
+        ".whd-scope .whd-sidebar {background-color:@theme_bg_color;color:@theme_fg_color;border-right:1px solid mix(@theme_bg_color,@theme_fg_color,0.18);}"
+        ".whd-scope .whd-bar {background-color:@theme_bg_color;border-bottom:1px solid mix(@theme_bg_color,@theme_fg_color,0.18);}"
+        ".whd-scope .current {color:#137348;font-weight:600;}"
+        ".whd-scope .missing {color:#a13b40;}"
+        ".whd-scope .warning {color:#8a5200;}"
+        ".whd-scope.dark-mode .current {color:#87e4b1;}"
+        ".whd-scope.dark-mode .missing {color:#ff999e;}"
+        ".whd-scope.dark-mode .warning {color:#ffcf85;}"
+        ".whd-scope .whd-footer {border-top:1px solid mix(@theme_bg_color,@theme_fg_color,0.18);}"
+        ".whd-scope checkbutton.exclusion > check {min-width:0;min-height:0;padding:0;margin:0;border:0;box-shadow:none;background:transparent;-gtk-icon-size:0;opacity:0;}"
+        ".whd-scope .filter-indicator {border:1px solid mix(@theme_bg_color,@theme_fg_color,0.35);border-radius:3px;background-color:@theme_base_color;color:@theme_text_color;font-weight:bold;}"
+        ".whd-scope .filter-indicator.excluded {border-color:#be3e40;background:#be3e40;color:#fff;}",-1);
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(a->window)),GTK_STYLE_PROVIDER(css),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);g_object_unref(css);
     GtkWidget *root=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     gtk_widget_add_css_class(root,"whd-scope");
+    GtkSettings *appearance=gtk_widget_get_settings(GTK_WIDGET(a->window));
+    if(appearance) {
+        sync_dark_mode(appearance,NULL,root);
+        g_signal_connect_object(appearance,"notify::gtk-application-prefer-dark-theme",
+            G_CALLBACK(sync_dark_mode),root,0);
+    }
     if(a->embedded){
         a->embedded_root=root;
         a->embedded_actions=g_simple_action_group_new();

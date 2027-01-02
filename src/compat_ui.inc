@@ -2,6 +2,7 @@
 /* Included by main.c: configuration owns its data; widgets never own actions. */
 static void show_configuration(AppState *state);
 static void dispatch_command(AppState *state, const char *action);
+static GtkWidget *make_script_bank(AppState *s);
 
 static char *compat_path(void) { return g_build_filename(g_get_user_config_dir(),"dopen","workflow.ini",NULL); }
 static void compat_error(AppState *s,const char *message) {
@@ -89,7 +90,7 @@ static void compat_bank_names(AppState *s) {
 }
 static GtkWidget *make_command_bank(AppState *s) {
  if(!s->config)compat_load(s);GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);s->bank_selector=gtk_drop_down_new(NULL,NULL);gtk_widget_set_hexpand(s->bank_selector,TRUE);GtkWidget *config=gtk_button_new_with_label("Configure…");g_signal_connect(config,"clicked",G_CALLBACK(configuration_clicked),s);gtk_box_append(GTK_BOX(row),s->bank_selector);gtk_box_append(GTK_BOX(row),config);gtk_box_append(GTK_BOX(box),row);
- s->bank_grid=gtk_grid_new();gtk_grid_set_column_homogeneous(GTK_GRID(s->bank_grid),TRUE);gtk_grid_set_column_spacing(GTK_GRID(s->bank_grid),3);gtk_grid_set_row_spacing(GTK_GRID(s->bank_grid),3);gtk_widget_add_css_class(box,"command-bank");GtkWidget *scroll=gtk_scrolled_window_new();gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll),146);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),220);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),s->bank_grid);gtk_box_append(GTK_BOX(box),scroll);g_signal_connect(s->bank_selector,"notify::selected",G_CALLBACK(bank_selected),s);compat_bank_names(s);return box;
+ s->bank_grid=gtk_grid_new();gtk_grid_set_column_homogeneous(GTK_GRID(s->bank_grid),TRUE);gtk_grid_set_column_spacing(GTK_GRID(s->bank_grid),3);gtk_grid_set_row_spacing(GTK_GRID(s->bank_grid),3);gtk_widget_add_css_class(box,"command-bank");GtkWidget *scroll=gtk_scrolled_window_new();gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll),146);gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll),220);gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll),TRUE);gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),s->bank_grid);gtk_box_append(GTK_BOX(box),scroll);g_signal_connect(s->bank_selector,"notify::selected",G_CALLBACK(bank_selected),s);compat_bank_names(s);gtk_box_append(GTK_BOX(box),make_script_bank(s));return box;
 }
 
 typedef struct { AppState *app;DOpenConfig *draft;GtkWidget *dialog,*status,*selector,*name,*rows,*path;GtkWidget *keys[DOPEN_COMMAND_COUNT];guint bank; } ConfigEditor;

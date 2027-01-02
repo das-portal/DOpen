@@ -10,6 +10,8 @@
 #include "workspace.h"
 #include "compat_config.h"
 
+#include "script_buttons.h"
+
 typedef struct {
     DOpenLister *left;
     DOpenLister *right;
@@ -17,6 +19,8 @@ typedef struct {
     GtkWidget *window;
     GtkWidget *outer_paned, *listers_paned;
     GtkWidget *bank_grid, *bank_selector;
+    ScriptButton scripts[SCRIPT_COUNT];
+    GtkWidget *script_widgets[SCRIPT_COUNT];
     DOpenConfig *config;
     GtkWidget *pages, *files_page, *disk_page, *collection_page;
     GtkEventController *file_shortcuts;
@@ -785,6 +789,7 @@ shortcut_swap_listers(GtkWidget *widget, GVariant *args, gpointer user_data)
 
 
 #include "compat_ui.inc"
+#include "script_ui.inc"
 
 static void dispatch_command(AppState *s, const char *action)
 {
@@ -855,6 +860,7 @@ state_free(gpointer data)
     dopen_operation_context_clear(&state->operations);
     g_clear_object(&state->text_css_provider);
     dopen_config_free(state->config);
+    script_clear(state->scripts);
     g_free(state->settings_path);
     g_free(state);
 }

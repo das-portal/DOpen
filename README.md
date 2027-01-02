@@ -6,9 +6,9 @@ DOpen is a compact native GTK4 application inspired by Directory Opus 4. Use two
 
 This project was developed for personal use, including preparing and managing Amiga files from Linux. It is shared as a foundation for anyone who wants to fork, adapt or continue development. Contributions and independent testing are welcome; there is no commitment to ongoing maintenance, feature requests or support.
 
-> **DOpus 4 workflow candidate: 2.0-dev8 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
+> **DOpus 4 workflow candidate: 2.0-dev9 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
 
-[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-dev8-drag) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
+[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-dev9-ui) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
 
 ## Installation
 
@@ -18,7 +18,7 @@ Choose the artifact for your system from the Actions run above. GitHub sign-in m
 
 | System | Architecture | Artifact |
 |---|---|---|
-| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev8-elementary-amd64` |
+| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev9-elementary-amd64` |
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -32,7 +32,7 @@ Install only the matching package and only if its checksum passes. The helper sh
 ### Build from source
 
 ```sh
-git clone --branch dev/2.0-dev8-drag https://github.com/das-portal/DOpen.git
+git clone --branch dev/2.0-dev9-ui https://github.com/das-portal/DOpen.git
 cd DOpen
 sudo apt install git build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 fuse3
 ./build.sh
@@ -164,19 +164,16 @@ dopen:protect
 dopen:tooltypes
 ```
 
-Right-click a custom button to edit its label and command. Drag one command-bank
-button onto another to swap their functions. Slot colours stay in their physical
-positions.
+The permanent two-row scripted bank has 16 slots. Click **Configure scripts…**
+or right-click a scripted button to edit its label, enabled state and command.
+Click an enabled button to run it, or drag one scripted button onto another to
+swap their positions. Blank or disabled buttons open the editor instead.
 
-Custom button settings are stored in:
-
-```text
-~/.config/dopen/buttons.ini
-```
-
-Upgrades preserve an existing custom layout. DOpen migrates the old fixed
-Protect and ToolTypes slots to Sync Preview and Open Opposite and adds the two Amiga
-actions only to genuinely empty custom slots.
+Script settings are stored in `~/.config/dopen/scripts.ini`. On first use DOpen
+restores editable slots from the old `buttons.ini` in their saved order. Both that
+file and the newer `workflow.ini` classic bank/shortcut configuration remain intact.
+The built-in scripts use optional Linux tools such as sha256sum, ffmpeg, zenity
+and notify-send; external commands are not covered by Undo.
 
 ### Macro placeholders
 
