@@ -38,6 +38,15 @@ static void count(DOpenLister *lister,guint n)
     g_autoptr(GPtrArray) files=dopen_lister_get_selected_files(lister);
     g_assert_cmpuint(files->len,==,n);
 }
+static guint opposite_opens;
+static void open_other(DOpenLister *source,GFile *drawer,gpointer opaque)
+{
+    DOpenLister *destination=opaque;
+    g_assert_true(source!=destination);
+    g_assert_true(dopen_lister_open_navigable(destination,drawer));
+    dopen_lister_set_active(source,FALSE);dopen_lister_set_active(destination,TRUE);
+    opposite_opens++;
+}
 int main(void)
 {
     gtk_init();
@@ -67,9 +76,26 @@ int main(void)
     g_autofree char *drag=g_strdup_printf("xdotool mousemove --window %lu %d %d mousedown 1 sleep 0.15 mousemove --window %lu %d %d sleep 0.15 mouseup 1",xid,x,y1,xid,x,y3);
     input(drag);count(l,3);
     input(drag);count(l,0);
+    dopen_lister_set_active(l,TRUE);
+    g_autofree char *cancel=g_strdup_printf("xdotool mousemove --window %lu %d %d mousedown 1 sleep 0.15 mousemove --window %lu %d %d sleep 0.15 key Escape mouseup 1",xid,x,y1,xid,x,y3);
+    input(cancel); count(l,0);
+    g_autofree char *drawer=g_build_filename(left,"drawer",NULL);
+    g_assert_cmpint(g_mkdir(drawer,0700),==,0);
+    dopen_lister_refresh(l);settle();
+    dopen_lister_set_opposite_open_func(l,open_other,r);
+    GtkWidget *row=GTK_WIDGET(gtk_list_box_get_row_at_index(GTK_LIST_BOX(l->list_box),0));
+    point(row,window,&x,&y1);
+    int same_x=x+100;
+    int to_x,to_y;point(r->list_box,window,&to_x,&to_y);
+    g_autofree char *same=g_strdup_printf("xdotool mousemove --window %lu %d %d mousedown 1 sleep 0.15 mousemove --window %lu %d %d sleep 0.15 mouseup 1",xid,x,y1,xid,same_x,y1);
+    input(same);g_assert_cmpuint(opposite_opens,==,0);count(l,0);
+    g_autofree char *cross=g_strdup_printf("xdotool mousemove --window %lu %d %d mousedown 1 sleep 0.15 mousemove --window %lu %d %d sleep 0.15 mouseup 1",xid,x,y1,xid,to_x,y1);
+    input(cross);g_assert_cmpuint(opposite_opens,==,1);count(l,0);
+    g_assert_true(r->active);g_autoptr(GFile) expected=g_file_new_for_path(drawer);
+    g_assert_true(g_file_equal(r->current_dir,expected));
     gtk_window_destroy(GTK_WINDOW(window));
     for(guint i=0;i<G_N_ELEMENTS(names);i++){g_autofree char *p=g_build_filename(left,names[i],NULL);g_remove(p);}
-    g_rmdir(left);g_rmdir(right);
-    g_print("PASS real GTK/X11 click focus, paint select and paint deselect\n");
+    g_rmdir(drawer);g_rmdir(left);g_rmdir(right);
+    g_print("PASS real GTK/X11 click focus, paint select/deselect/cancel and cross-pane drawer release\n");
     return 0;
 }

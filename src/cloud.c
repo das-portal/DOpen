@@ -488,6 +488,7 @@ dopen_cloud_unmount_path(const char *mount_path, GError **error)
 
     if (mount_path == NULL || !path_is_mounted(mount_path))
         return TRUE;
+    if(!dopen_cloud_check_path(mount_path,error))return FALSE;
 
     for (guint i = 0; i < G_N_ELEMENTS(programs); i++) {
         program = g_find_program_in_path(programs[i]);

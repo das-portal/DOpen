@@ -54,7 +54,7 @@ to DOpen’s separate settings file. Existing mount locks prevent concurrent wri
 The Files mount layer protects the hidden Linux directory and rejects stale
 mount paths if a helper disconnects. Always check the HDF after unexpected loss.
 
-## DOpus 4-oriented workflow (dev6 candidate)
+## DOpus 4-oriented workflow (dev7 candidate)
 
 The Files workspace uses the classic command shortcuts as defaults. Space
 switches the active lister, Enter focuses its path, Alt+Left/Right navigates
@@ -74,3 +74,5 @@ allocation. The native DateStamp extension is a tracked patch over the same
 qualified 0.20.0-dev1 source pin; the actual '26 native handler bytes are
 unchanged. All workflows must pass elementary qualification before installing
 the dev6 package. The unpatched dev5 remains separate.
+
+Dev7 retains the dev6 qualified backend. See [Dev7 application review](DEV7-APP-REVIEW.md) for the recursive operation filter, named batches, lister input, cloud guard, archive and Trash changes. No PFS backend requalification is part of dev7.

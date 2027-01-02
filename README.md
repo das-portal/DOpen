@@ -6,9 +6,9 @@ DOpen is a compact native GTK4 application inspired by Directory Opus 4. Use two
 
 This project was developed for personal use, including preparing and managing Amiga files from Linux. It is shared as a foundation for anyone who wants to fork, adapt or continue development. Contributions and independent testing are welcome; there is no commitment to ongoing maintenance, feature requests or support.
 
-> **DOpus 4 workflow candidate: 2.0-dev6 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
+> **DOpus 4 workflow candidate: 2.0-dev7 (PFS3AIO '26).** Use disposable copies of valuable HDFs. This build uses LibPFS3 0.20.0-dev1, including experimental indexed and large-file profiles. Use only a package from a successful qualification run; this is not certified as a stable release.
 
-[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-dopus4-pfs3aio26) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
+[Download elementary OS 8 development packages and see test results](https://github.com/das-portal/DOpen/actions/workflows/linux.yml?query=branch%3Adev%2F2.0-dev7) · [LibPFS3 / AmiDisk Toolbox](https://github.com/das-portal/LibPFS3) · [PFS mounting and recovery](PFS3-MOUNTING.md) · [Custom button cookbook](CUSTOM-BUTTON-MACROS.txt) · [Changelog](CHANGELOG.md)
 
 ## Installation
 
@@ -18,7 +18,7 @@ Choose the artifact for your system from the Actions run above. GitHub sign-in m
 
 | System | Architecture | Artifact |
 |---|---|---|
-| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev6-dopus4-pfs3aio26-elementary-amd64` |
+| Ubuntu 24.04 / elementary OS 8 | x86-64 | `DOpen-2.0-dev7-elementary-amd64` |
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -32,7 +32,7 @@ Install only the matching package and only if its checksum passes. The helper sh
 ### Build from source
 
 ```sh
-git clone --branch dev/2.0-dopus4-pfs3aio26 https://github.com/das-portal/DOpen.git
+git clone --branch dev/2.0-dev7 https://github.com/das-portal/DOpen.git
 cd DOpen
 sudo apt install git build-essential dpkg-dev meson ninja-build libgtk-4-dev libfuse3-dev pkg-config python3 fuse3
 ./build.sh

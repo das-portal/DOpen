@@ -59,6 +59,7 @@ struct _DOpenLister {
     GtkWidget *list_box;
     GtkWidget *scroller;
     GtkWidget *status_label;
+    GtkWidget *role_label,*filter_bar,*filter_label,*clear_operation,*clear_display;
     GtkWidget *size_header,*type_header,*date_header;
     GFile *current_dir;
 
@@ -93,6 +94,7 @@ struct _DOpenLister {
     double press_x, press_y;
     int paint_last;
     GFile *gesture_directory;
+    GPtrArray *paint_before;
     gboolean directories_first;
     gboolean show_size, show_type, show_date;
     gboolean navigating_history;
@@ -121,6 +123,21 @@ static void dopen_lister_load(DOpenLister *self);
 static void mark_active(DOpenLister *self);
 static void on_row_activated(GtkListBox *box, GtkListBoxRow *row, gpointer user_data);
 
+static void cancel_paint(DOpenLister *self)
+{
+    self->paint_active=FALSE;
+    g_clear_object(&self->gesture_directory);
+    if(!self->paint_before)return;
+    gtk_list_box_unselect_all(GTK_LIST_BOX(self->list_box));
+    for(GtkWidget *row=gtk_widget_get_first_child(self->list_box);row;row=gtk_widget_get_next_sibling(row)){
+        GFile *file=g_object_get_data(G_OBJECT(row),"ami-file");
+        for(guint i=0;file && i<self->paint_before->len;i++)
+            if(g_file_equal(file,g_ptr_array_index(self->paint_before,i))){
+                gtk_list_box_select_row(GTK_LIST_BOX(self->list_box),GTK_LIST_BOX_ROW(row));break;
+            }
+    }
+    g_clear_pointer(&self->paint_before,g_ptr_array_unref);
+}
 #define TYPEAHEAD_RESET_MS 1200
 
 static gboolean
@@ -214,6 +231,9 @@ on_typeahead_key_pressed(GtkEventControllerKey *controller,
     (void)controller;
     (void)keycode;
 
+    if(keyval==GDK_KEY_Escape && self->paint_active){
+        cancel_paint(self);return TRUE;
+    }
     if (!self->active || self->loading)
         return FALSE;
 
@@ -618,6 +638,28 @@ restore_summary_status(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+static void update_filter_bar(DOpenLister *self)
+{
+    if(!self->filter_bar)return;
+    g_autofree char *text=g_strdup_printf("%s%s%s%s%s",
+        self->operation_filter?"Operation filter: ":"",self->operation_filter?self->operation_filter:"",
+        self->operation_filter && self->filter_pattern?" | ":"",
+        self->filter_pattern?"Display only: ":"",self->filter_pattern?self->filter_pattern:"");
+    gtk_label_set_text(GTK_LABEL(self->filter_label),text);
+    gtk_widget_set_tooltip_text(self->filter_label,text);
+    gtk_widget_set_visible(self->clear_operation,self->operation_filter!=NULL);
+    gtk_widget_set_visible(self->clear_display,self->filter_pattern!=NULL);
+    gtk_widget_set_visible(self->filter_bar,self->operation_filter||self->filter_pattern);
+}
+static void clear_operation_clicked(GtkButton *button,gpointer data)
+{
+    (void)button;dopen_lister_set_operation_filter(data,NULL);
+}
+static void clear_display_clicked(GtkButton *button,gpointer data)
+{
+    (void)button;dopen_lister_select_pattern(data,NULL,TRUE);
+}
+
 static void
 update_summary_status(DOpenLister *self)
 {
@@ -659,8 +701,7 @@ update_summary_status(DOpenLister *self)
         free_size = g_format_size_full(self->free_bytes, G_FORMAT_SIZE_IEC_UNITS);
         g_string_append_printf(summary, " | %s free", free_size);
     }
-    if(self->operation_filter)g_string_append_printf(summary," | Operation filter: %s",self->operation_filter);
-    if(self->filter_pattern)g_string_append_printf(summary," | Display: %s",self->filter_pattern);
+    update_filter_bar(self);
     if (self->archive_root != NULL)
         g_string_append(summary, " | copy items out to edit them");
 
@@ -750,6 +791,7 @@ on_primary_pressed(GtkGestureClick *gesture, int count, double x, double y,
     mark_active(self);
     gtk_widget_grab_focus(self->list_box);
     if (state & GDK_CONTROL_MASK) return;
+    g_clear_pointer(&self->paint_before,g_ptr_array_unref);
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     self->paint_active = count == 1 && row != NULL;
     self->press_x = x; self->press_y = y;
@@ -759,6 +801,7 @@ on_primary_pressed(GtkGestureClick *gesture, int count, double x, double y,
         on_row_activated(GTK_LIST_BOX(self->list_box), row, self);
         return;
     }
+    self->paint_before=dopen_lister_get_selected_files(self);
     self->paint_last = gtk_list_box_row_get_index(row);
     self->paint_select = !gtk_list_box_row_is_selected(row);
     if (self->paint_select) gtk_list_box_select_row(GTK_LIST_BOX(self->list_box), row);
@@ -802,17 +845,15 @@ on_primary_released(GtkGestureClick *gesture, int count, double x, double y, gpo
         DOpenLister *target = g_object_get_data(G_OBJECT(ancestor), "dopen-lister");
         if (target != NULL) { outside = target != self; break; }
     }
-    if (outside && self->paint_active && self->gesture_directory != NULL &&
-        ABS(x - self->press_x) > 64 && ABS(x - self->press_x) > 2 * ABS(y - self->press_y) &&
-        self->opposite_open_func != NULL) {
-        GtkListBoxRow *row = gtk_list_box_get_row_at_y(GTK_LIST_BOX(self->list_box), (int)self->press_y);
-        if (row != NULL) {
-            if (self->paint_select) gtk_list_box_unselect_row(GTK_LIST_BOX(self->list_box), row);
-            else gtk_list_box_select_row(GTK_LIST_BOX(self->list_box), row);
-        }
-        self->opposite_open_func(self, self->gesture_directory, self->opposite_open_data);
+    if (self->paint_active && self->gesture_directory &&
+        ABS(x-self->press_x)>64 && ABS(x-self->press_x)>2*ABS(y-self->press_y)){
+        g_autoptr(GFile) directory=g_object_ref(self->gesture_directory);
+        cancel_paint(self);
+        if(outside && self->opposite_open_func)
+            self->opposite_open_func(self,directory,self->opposite_open_data);
     }
-    self->paint_active = FALSE;
+    self->paint_active=FALSE;
+    g_clear_pointer(&self->paint_before,g_ptr_array_unref);
     g_clear_object(&self->gesture_directory);
 }
 
@@ -835,8 +876,7 @@ static void on_paint_cancel(GtkGesture *gesture,GdkEventSequence *sequence,gpoin
 {
     (void)gesture;(void)sequence;
     DOpenLister *self=opaque;
-    self->paint_active=FALSE;
-    g_clear_object(&self->gesture_directory);
+    if(self->paint_active)cancel_paint(self);
 }
 
 static GdkContentProvider *
@@ -1597,6 +1637,7 @@ dopen_lister_free(gpointer data)
     g_clear_pointer(&self->directory_states, g_hash_table_unref);
     g_clear_object(&self->listed_dir);
     g_clear_object(&self->gesture_directory);
+    g_clear_pointer(&self->paint_before,g_ptr_array_unref);
     clear_archive_view(self);
     if (self->typeahead_buffer != NULL)
         g_string_free(self->typeahead_buffer, TRUE);
@@ -1673,6 +1714,10 @@ dopen_lister_new(const char *title,
 
     header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 
+    self->role_label=gtk_label_new("DEST");
+    gtk_widget_add_css_class(self->role_label,"heading");
+    gtk_widget_set_tooltip_text(self->role_label,"Inactive lister — destination for Copy and Move");
+    gtk_box_append(GTK_BOX(header),self->role_label);
     self->path_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(self->path_entry),
                                    "Path or Amiga assign, for example Work:Tools");
@@ -1823,6 +1868,20 @@ dopen_lister_new(const char *title,
     gtk_widget_set_hexpand(scroller, TRUE);
     gtk_box_append(GTK_BOX(self->root), scroller);
 
+    self->filter_bar=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,4);
+    self->filter_label=gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(self->filter_label),0);
+    gtk_label_set_ellipsize(GTK_LABEL(self->filter_label),PANGO_ELLIPSIZE_END);
+    gtk_widget_set_hexpand(self->filter_label,TRUE);
+    self->clear_operation=gtk_button_new_with_label("Clear filter");
+    self->clear_display=gtk_button_new_with_label("Clear display");
+    g_signal_connect(self->clear_operation,"clicked",G_CALLBACK(clear_operation_clicked),self);
+    g_signal_connect(self->clear_display,"clicked",G_CALLBACK(clear_display_clicked),self);
+    gtk_box_append(GTK_BOX(self->filter_bar),self->filter_label);
+    gtk_box_append(GTK_BOX(self->filter_bar),self->clear_operation);
+    gtk_box_append(GTK_BOX(self->filter_bar),self->clear_display);
+    gtk_box_append(GTK_BOX(self->root),self->filter_bar);
+    gtk_widget_set_visible(self->filter_bar,FALSE);
     self->status_label = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(self->status_label), 0.0f);
     gtk_widget_add_css_class(self->status_label, "dim-label");
@@ -2046,7 +2105,7 @@ gboolean
 dopen_lister_is_read_only(DOpenLister *lister)
 {
     g_return_val_if_fail(lister != NULL, TRUE);
-    return lister->archive_root != NULL || lister->location_read_only ||
+    return lister->archive_root != NULL || lister->location_read_only || !lister_cloud_valid(lister->current_dir) ||
            !dopen_pfs3_check_file(lister->current_dir,NULL);
 }
 
@@ -2069,6 +2128,8 @@ dopen_lister_set_active(DOpenLister *lister, gboolean active)
 {
     g_return_if_fail(lister != NULL);
     lister->active = active;
+    gtk_label_set_text(GTK_LABEL(lister->role_label),active?"SOURCE":"DEST");
+    gtk_widget_set_tooltip_text(lister->role_label,active?"Active source lister":"Inactive destination lister");
     if (active)
         gtk_widget_add_css_class(lister->path_entry, "active-path");
     else {

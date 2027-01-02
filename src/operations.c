@@ -1609,6 +1609,21 @@ static gboolean ensure_filtered_dir(GFile *dir,GFile *boundary,UndoEntry *undo,G
     return operation_check_file(dir,error);
 }
 
+static gboolean filtered_parent_chain(GFile *leaf,GFile *root,GError **error)
+{
+    g_autoptr(GFile) parent=g_file_get_parent(leaf);
+    while(parent && (g_file_equal(parent,root)||g_file_has_prefix(parent,root))){
+        if(!operation_check_file(parent,error))return FALSE;
+        if(g_file_query_file_type(parent,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)!=G_FILE_TYPE_DIRECTORY){
+            g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_FAILED,"A filtered source drawer changed to a link or disappeared.");return FALSE;
+        }
+        if(g_file_equal(parent,root))return TRUE;
+        GFile *next=g_file_get_parent(parent);g_object_unref(parent);parent=next;
+    }
+    g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_FILENAME,"Filtered source escapes selected drawer.");
+    return FALSE;
+}
+
 static TransferResult transfer_filtered_target(DOpenOperationContext *ctx,GFile *source,GFile *target,
     gboolean move,const char *operation,ConflictState *conflicts,UndoEntry *undo,
     const char *filter,GError **error)
@@ -1637,7 +1652,7 @@ static TransferResult transfer_filtered_target(DOpenOperationContext *ctx,GFile 
         if(!relative){g_set_error_literal(error,G_IO_ERROR,G_IO_ERROR_INVALID_FILENAME,"Invalid filtered relative path.");return TRANSFER_FAILED;}
         g_autoptr(GFile) to=g_file_resolve_relative_path(target,relative);
         g_autoptr(GFile) parent=g_file_get_parent(to);
-        if(!operation_check_file(leaf,error))return TRANSFER_FAILED;
+        if(!operation_check_file(leaf,error)||!filtered_parent_chain(leaf,source,error))return TRANSFER_FAILED;
         /* A file that changed into a directory after enumeration must not
          * silently turn into an unfiltered recursive move. */
         if(g_file_query_file_type(leaf,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)==G_FILE_TYPE_DIRECTORY){
@@ -2077,6 +2092,19 @@ static void named_pattern_preview(GtkButton *button,gpointer user_data)
         gtk_editable_set_text(GTK_EDITABLE(g_ptr_array_index(data->entries,i)),expanded);
     }
 }
+static gboolean named_same_location(GFile *a,GFile *b)
+{
+    if(!a||!b)return FALSE;
+    if(g_file_equal(a,b))return TRUE;
+    g_autoptr(GFile) ap=g_file_get_parent(a),bp=g_file_get_parent(b);
+    g_autofree char *an=g_file_get_basename(a),*bn=g_file_get_basename(b);
+    g_autofree char *af=an?g_utf8_casefold(an,-1):NULL,*bf=bn?g_utf8_casefold(bn,-1):NULL;
+    if(ap && bp && g_file_equal(ap,bp) && g_strcmp0(af,bf)==0)return TRUE;
+    g_autofree char *patha=g_file_get_path(a),*pathb=g_file_get_path(b);
+    struct stat sa,sb;
+    return patha && pathb && lstat(patha,&sa)==0 && lstat(pathb,&sb)==0 &&
+           sa.st_dev==sb.st_dev && sa.st_ino==sb.st_ino;
+}
 static void named_dialog_response(GtkDialog *dialog,int response,gpointer user_data)
 {
     NamedDialog *data=user_data;
@@ -2110,8 +2138,8 @@ static void named_dialog_response(GtkDialog *dialog,int response,gpointer user_d
         for(guint j=0;j<data->files->len;j++){
             GFile *src=g_ptr_array_index(data->files,j);
             g_autoptr(GFile) ss=uaem_sidecar_for(src);
-            if((i!=j && g_file_equal(src,target)) || (ss && g_file_equal(ss,target)) ||
-               (side && (g_file_equal(src,side) || (i!=j && ss && g_file_equal(ss,side))))) {
+            if(((i!=j || !move) && named_same_location(src,target)) || named_same_location(ss,target) ||
+               (side && (named_same_location(src,side) || (i!=j && named_same_location(ss,side))))) {
                 g_set_error_literal(&error,G_IO_ERROR,G_IO_ERROR_EXISTS,"A destination overlaps a selected source; rename in separate steps.");goto invalid;
             }
         }
@@ -2144,7 +2172,7 @@ static void named_dialog_response(GtkDialog *dialog,int response,gpointer user_d
         dopen_lister_refresh(data->source_lister);
         if(data->dest_lister!=data->source_lister)dopen_lister_refresh(data->dest_lister);
         g_autofree char *message=g_strdup_printf("%u item(s) completed%s%s",done,
-            cancelled?"; cancelled":error?"; stopped":"",error?error->message:"");
+            cancelled?"; cancelled":error?"; stopped: ":"",error?error->message:"");
         if(error)alert(ctx,"Named operation stopped",message);
         else dopen_lister_set_status(data->source_lister,message);
     }
